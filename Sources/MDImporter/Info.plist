@@ -47,6 +47,7 @@
 		<string>com.bambulab.3mf</string>
 		<string>com.prusaslicer.3mf</string>
 		<string>com.orcaslicer.3mf</string>
+		<string>com.shapr3d.3d-manufacturing.3mf</string>
 		<string>com.andreymaltsev.gcode</string>
 		<string>public.gcode</string>
 		<string>com.ultimaker.cura.gcode</string>

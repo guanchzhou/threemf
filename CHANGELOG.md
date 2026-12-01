@@ -4,6 +4,9 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 
 ## [Unreleased]
 
+### Fixed
+- **Quick Look, thumbnails, and Spotlight for Shapr3D-typed `.3mf` files**: Quick Look preview, Finder thumbnails, Spotlight importer (`Info.plist` + `Schema.xml`), and the host app now declare `com.shapr3d.3d-manufacturing.3mf`, the UTI Shapr3D registers for `.3mf` when installed (#26, #21).
+
 ## [1.7.0] - 2026-11-30
 
 ### Added
