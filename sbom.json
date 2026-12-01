@@ -2,7 +2,7 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:BD2DDBD0-436E-4BD0-A89B-4D6C05637152",
-  "version": 8,
+  "version": 9,
   "metadata": {
     "timestamp": "2026-12-01T00:00:00Z",
     "component": {
@@ -33,7 +33,7 @@
     {
       "type": "library",
       "name": "ZIPFoundation",
-      "version": "0.9.20",
+      "version": "0.9.21",
       "description": "Effortless ZIP handling in Swift",
       "licenses": [
         {
@@ -42,7 +42,7 @@
           }
         }
       ],
-      "purl": "pkg:swift/github.com/weichsel/ZIPFoundation@0.9.20",
+      "purl": "pkg:swift/github.com/weichsel/ZIPFoundation@0.9.21",
       "externalReferences": [
         {
           "type": "vcs",

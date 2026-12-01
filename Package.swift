@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "threemf-cli", targets: ["ThreeMFCLI"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/weichsel/ZIPFoundation.git", exact: "0.9.20"),
+        .package(url: "https://github.com/weichsel/ZIPFoundation.git", exact: "0.9.21"),
     ],
     targets: [
         .target(
