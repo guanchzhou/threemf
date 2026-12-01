@@ -9,7 +9,12 @@ enum BoundedFileReader {
         case fileTooLarge
     }
 
-    static func dataContents(of url: URL, maxByteCount: Int) throws -> Data {
+    static func dataContents(
+        of url: URL,
+        maxByteCount: Int,
+        cancellation: ParseCancellation? = nil
+    ) throws -> Data {
+        try cancellation?.check()
         guard maxByteCount >= 0 else {
             throw ReadError.fileTooLarge
         }
@@ -42,7 +47,12 @@ enum BoundedFileReader {
 
         let chunkSize = 64 * 1024
         var buffer = [UInt8](repeating: 0, count: chunkSize)
+        var chunksRead = 0
         while true {
+            chunksRead &+= 1
+            if (chunksRead & 0x0F) == 0 {
+                try cancellation?.check()
+            }
             let remaining = maxByteCount - data.count
             let toRead = min(chunkSize, remaining + 1)
             let bytesRead: Int = buffer.withUnsafeMutableBytes { raw in

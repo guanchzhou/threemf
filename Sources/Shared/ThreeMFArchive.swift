@@ -26,6 +26,7 @@ final class ThreeMFArchive {
         var ordered: [Entry] = []
         var byPath: [String: Entry] = [:]
         for entry in archive {
+            guard entry.type == .file else { continue }
             if ordered.count >= Self.maxDirectoryEntries {
                 break
             }

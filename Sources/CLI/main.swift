@@ -1,54 +1,29 @@
-import AppKit
 import Foundation
-import SceneKit
-import simd
 
 // MARK: - Entry point
 
-let cliArgs = CommandLine.arguments
-
-guard cliArgs.count >= 2 else {
-    CLI.printUsage()
-    exit(2)
-}
-
 do {
-    switch cliArgs[1] {
-    case "info":
-        guard cliArgs.count >= 3 else {
-            CLI.printUsage()
-            exit(2)
-        }
-        try CLI.info(file: URL(fileURLWithPath: cliArgs[2]))
-    case "validate":
-        guard cliArgs.count >= 3 else {
-            CLI.printUsage()
-            exit(2)
-        }
-        try CLI.validate(file: URL(fileURLWithPath: cliArgs[2]))
-    case "thumbnail":
-        guard cliArgs.count >= 4 else {
-            CLI.printUsage()
-            exit(2)
-        }
-        let size = try CLI.resolveSize(from: cliArgs)
-        let plate = try CLI.resolvePlate(from: cliArgs)
-        let useCache = cliArgs.contains("--cache")
+    let command = try CLI.parseCommand(arguments: CommandLine.arguments)
+    switch command {
+    case .help:
+        CLI.printUsage()
+        exit(0)
+    case .version:
+        CLI.printVersion()
+        exit(0)
+    case let .info(file):
+        try CLI.info(file: file)
+    case let .validate(file):
+        try CLI.validate(file: file)
+    case let .thumbnail(input, output, size, useCache, plate):
         try CLI.thumbnail(
-            input: URL(fileURLWithPath: cliArgs[2]),
-            output: URL(fileURLWithPath: cliArgs[3]),
+            input: input,
+            output: output,
             size: size,
             useCache: useCache,
             plate: plate
         )
-    case "batch":
-        guard cliArgs.count >= 4 else {
-            CLI.printUsage()
-            exit(2)
-        }
-        let action = cliArgs[2]
-        let files = cliArgs[3...].map { URL(fileURLWithPath: $0) }
-        // Drive the async batch runner from the synchronous CLI entry point.
+    case let .batch(action, files):
         let semaphore = DispatchSemaphore(value: 0)
         var batchError: Error?
         Task {
@@ -60,12 +35,6 @@ do {
         if let batchError {
             throw batchError
         }
-    case "-h", "--help", "help":
-        CLI.printUsage()
-        exit(0)
-    default:
-        CLI.printUsage()
-        exit(2)
     }
 } catch let error as CLIError where error.isUsageError {
     FileHandle.standardError.write(Data("error: \(error.localizedDescription)\n".utf8))

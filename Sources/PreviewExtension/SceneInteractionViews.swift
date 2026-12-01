@@ -1,9 +1,15 @@
 import AppKit
 import SceneKit
+import simd
 
-/// SCNView subclass: scroll = zoom (FOV), right-drag = pan, left-drag = orbit.
+/// SCNView subclass: scroll/pinch = zoom (FOV or orthographic scale), right-drag = pan, left-drag = orbit.
 /// Forwards keyDown to a callback so the controller handles HUD/wireframe/preset shortcuts.
 class ZoomSCNView: SCNView {
+    static let minFOV: CGFloat = 10
+    static let maxFOV: CGFloat = 75
+    static let minOrthoScale: Double = 0.15
+    static let maxOrthoScale: Double = 8.0
+
     private var isPanning = false
     private var lastPanPoint: NSPoint = .zero
 
@@ -31,8 +37,33 @@ class ZoomSCNView: SCNView {
             return
         }
         let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.2 : 1.0)
-        let newFOV = camera.fieldOfView - delta
-        camera.fieldOfView = min(max(newFOV, 5), 120)
+        if camera.usesOrthographicProjection {
+            let factor = max(0.8, min(1.25, 1.0 - Double(delta) * 0.01))
+            camera.orthographicScale = min(
+                max(camera.orthographicScale * factor, Self.minOrthoScale),
+                Self.maxOrthoScale
+            )
+        } else {
+            let newFOV = camera.fieldOfView - delta
+            camera.fieldOfView = min(max(newFOV, Self.minFOV), Self.maxFOV)
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard let camera = pointOfView?.camera else {
+            super.magnify(with: event)
+            return
+        }
+        let factor = max(0.5, min(2.0, 1.0 - Double(event.magnification)))
+        if camera.usesOrthographicProjection {
+            camera.orthographicScale = min(
+                max(camera.orthographicScale * factor, Self.minOrthoScale),
+                Self.maxOrthoScale
+            )
+        } else {
+            let scaledFOV = CGFloat(Double(camera.fieldOfView) * factor)
+            camera.fieldOfView = min(max(scaledFOV, Self.minFOV), Self.maxFOV)
+        }
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -43,8 +74,21 @@ class ZoomSCNView: SCNView {
     override func rightMouseDragged(with event: NSEvent) {
         guard isPanning, let cameraNode = pointOfView else { return }
         let current = event.locationInWindow
-        let dx = Float(current.x - lastPanPoint.x) * 0.005
-        let dy = Float(current.y - lastPanPoint.y) * 0.005
+        let viewHeight = Float(max(bounds.height, 200))
+
+        // Scale world-space pan speed to the visible vertical span at the origin so cursor
+        // drag feels 1:1 whether zoomed out or zoomed tightly into fine detail.
+        let visibleHeight: Float
+        if let camera = cameraNode.camera, camera.usesOrthographicProjection {
+            visibleHeight = Float(camera.orthographicScale * 2.0)
+        } else {
+            let dist = max(0.25, simd_length(cameraNode.simdWorldPosition))
+            let fovRadians = Float(cameraNode.camera?.fieldOfView ?? 45) * .pi / 180
+            visibleHeight = 2.0 * dist * tan(fovRadians * 0.5)
+        }
+        let unitsPerPoint = visibleHeight / viewHeight
+        let dx = Float(current.x - lastPanPoint.x) * unitsPerPoint
+        let dy = Float(current.y - lastPanPoint.y) * unitsPerPoint
         lastPanPoint = current
 
         let right = cameraNode.simdWorldRight

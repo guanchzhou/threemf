@@ -3,14 +3,18 @@ import AppKit
 /// Static keyboard cheat sheet shown via the `?` overlay.
 let keyboardShortcuts: [(key: String, action: String)] = [
     ("i", "Toggle info HUD"),
+    ("r / 0", "Reset camera view"),
+    ("o", "Orthographic / perspective camera"),
     ("w", "Wireframe view"),
     ("g", "Print-bed grid"),
     ("a", "XYZ axis gizmo"),
-    ("c", "Cycle G-code color mode"),
-    ("p", "Play/pause G-code animation"),
     ("1–6", "Camera presets (top/bottom/front/back/left/right)"),
+    ("⏎", "Load 3D mesh (from plate thumbnail)"),
     ("← →", "Cycle plates (Bambu 3MF)"),
     ("↑ ↓", "Step G-code layers"),
+    ("l", "Single-layer / cumulative G-code view"),
+    ("c", "Cycle G-code color mode"),
+    ("p", "Play/pause G-code animation"),
     ("?", "Show this help"),
 ]
 

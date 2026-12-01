@@ -23,7 +23,10 @@ jobs:
         run: brew install xcodegen
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: |
+          xcodegen generate
+          mkdir -p threemf.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          cp Package.resolved threemf.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
       - name: Compute build number
         id: buildnum
@@ -32,10 +35,10 @@ jobs:
       - name: Build
         env:
           BUILD_NUMBER: ${{ steps.buildnum.outputs.build }}
-        run: xcodebuild -project threemf.xcodeproj -scheme ThreeMFQuickLook -configuration Release build CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0 ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+        run: xcodebuild -project threemf.xcodeproj -scheme ThreeMFQuickLook -configuration Release -onlyUsePackageVersionsFromResolvedFile build CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0 ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
 
       - name: Run tests
-        run: xcodebuild -project threemf.xcodeproj -scheme ThreeMFTests -configuration Debug test CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0 ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO
+        run: xcodebuild -project threemf.xcodeproj -scheme ThreeMFTests -configuration Debug -onlyUsePackageVersionsFromResolvedFile test CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0 ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO
 
       - name: Package unsigned app
         run: |

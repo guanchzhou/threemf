@@ -9,7 +9,7 @@
 	<key>CFBundleName</key>
 	<string>ThreeMFPreviewExtension</string>
 	<key>CFBundleDisplayName</key>
-	<string>3MF Preview</string>
+	<string>threemf Preview</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>CFBundleShortVersionString</key>
@@ -31,8 +31,15 @@
 			<key>QLSupportedContentTypes</key>
 			<array>
 				<string>com.andreymaltsev.threemf</string>
+				<string>org.3mfconsortium.3mf</string>
+				<string>public.3mf</string>
 				<string>com.bambulab.3mf</string>
+				<string>com.prusaslicer.3mf</string>
+				<string>com.orcaslicer.3mf</string>
 				<string>com.andreymaltsev.gcode</string>
+				<string>public.gcode</string>
+				<string>com.ultimaker.cura.gcode</string>
+				<string>org.reprap.gcode</string>
 				<string>public.standard-tesselated-geometry-format</string>
 			</array>
 			<key>QLSupportsSearchableItems</key>

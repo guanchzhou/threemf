@@ -31,10 +31,7 @@ public enum ToolpathSceneBuilder {
 
         addLayerNodes(to: modelNode, toolpath: toolpath, colorMode: colorMode)
         if let range = visibleLayers {
-            for child in modelNode.childNodes {
-                guard let idx = layerIndex(from: child) else { continue }
-                child.isHidden = !range.contains(idx)
-            }
+            setVisibleLayers(range: range, on: modelNode)
         }
 
         // 3D-print Z-up to SceneKit Y-up.
@@ -42,7 +39,9 @@ public enum ToolpathSceneBuilder {
         scene.rootNode.addChildNode(modelNode)
 
         // Center + scale to ±1 to match the rest of the app's framing convention.
-        let (lo, hi) = (toolpath.boundingBox.min, toolpath.boundingBox.max)
+        let bbox = toolpath.boundingBox
+        let lo = bbox.min
+        let hi = bbox.max
         let center = SCNVector3((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2)
         modelNode.pivot = SCNMatrix4MakeTranslation(center.x, center.y, center.z)
         let dims = hi - lo
@@ -88,7 +87,8 @@ public enum ToolpathSceneBuilder {
     ) -> SCNScene {
         let scene = buildScene(from: toolpath, colorMode: colorMode)
         if let cam = scene.rootNode.childNode(withName: "camera", recursively: true) {
-            let dims = toolpath.boundingBox.max - toolpath.boundingBox.min
+            let bbox = toolpath.boundingBox
+            let dims = bbox.max - bbox.min
             let maxDim = max(dims.x, max(dims.y, dims.z))
             let normalizeScale: Float = maxDim > 0 ? 2.0 / maxDim : 1.0
             let halfExtents = simd_float3(dims.x, dims.z, dims.y) * (0.5 * normalizeScale)
@@ -105,9 +105,15 @@ public enum ToolpathSceneBuilder {
 
     /// Shows layers with `layerIndex <= layer` and hides the rest. Does not rebuild geometry.
     public static func setVisibleLayers(through layer: Int, on modelNode: SCNNode) {
+        setVisibleLayers(range: 0 ... max(0, layer), on: modelNode)
+    }
+
+    /// Shows layers whose `layerIndex` lies inside `range` (e.g. `layer ... layer` for
+    /// single-layer isolation or `0 ... layer` for cumulative scrubbing).
+    public static func setVisibleLayers(range: ClosedRange<Int>, on modelNode: SCNNode) {
         for child in modelNode.childNodes {
             guard let idx = layerIndex(from: child) else { continue }
-            child.isHidden = idx > layer
+            child.isHidden = !range.contains(idx)
         }
     }
 
@@ -198,6 +204,7 @@ public enum ToolpathSceneBuilder {
         var maxFeed: Float = 0
         for seg in segments {
             let f = seg.feedrate
+            guard f.isFinite else { continue }
             if f > maxFeed {
                 maxFeed = f
             }
@@ -208,7 +215,7 @@ public enum ToolpathSceneBuilder {
         if !minFeed.isFinite {
             minFeed = 1
         }
-        if maxFeed <= 0 {
+        if !maxFeed.isFinite || maxFeed <= 0 {
             maxFeed = 1
         }
         return (minFeed, maxFeed)
@@ -305,8 +312,8 @@ public enum ToolpathSceneBuilder {
                 : simd_float3(0.5, 0.5, 0.5) // gray
         case .feedrate:
             let f = segment.feedrate
-            guard f > 0, maxFeed > minFeed else { return simd_float3(0.5, 0.5, 0.5) }
-            let t = (f - minFeed) / (maxFeed - minFeed)
+            guard f.isFinite, f > 0, maxFeed > minFeed else { return simd_float3(0.5, 0.5, 0.5) }
+            let t = min(max((f - minFeed) / (maxFeed - minFeed), 0), 1)
             return simd_float3(t, 0.4, 1 - t)
         case .uniform:
             return simd_float3(0.2, 0.6, 1.0)

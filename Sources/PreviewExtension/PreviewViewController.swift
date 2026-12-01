@@ -50,57 +50,82 @@ enum PreviewError: Error, LocalizedError {
     }
 }
 
+/// Prepared off-main-thread mesh scene bundle ready to attach to `ZoomSCNView` in O(1).
+private struct PreparedMeshScene: @unchecked Sendable {
+    let fullMesh: MeshData
+    let displayBounds: BoundingBox
+    let scene: SCNScene
+    let stats: HUDStats
+}
+
+/// Prepared off-main-thread G-code toolpath scene bundle.
+private struct PreparedToolpathScene: @unchecked Sendable {
+    let toolpath: ToolpathData
+    let scene: SCNScene
+}
+
+/// Single cohesive value holding all per-file preview state so switching files or dismissing
+/// Quick Look resets everything atomically with zero cross-file leakage.
+private struct PreviewContentState {
+    var fileSizeBytes: Int64 = 0
+    var loadedMesh: MeshData?
+    var loadedToolpath: ToolpathData?
+    var activeMeshBounds: BoundingBox?
+    var plates: [ThreeMFExtractor.PlateThumbnail] = []
+    var meshPlates: [PlateInfo] = []
+    var currentPlateIndex: Int = 0
+    var plateInfoByNumber: [Int: BambuPlateInfo] = [:]
+    var plateInfoRequested: Set<Int> = []
+    var hudStats: HUDStats?
+    var defaultCameraPosition: SCNVector3?
+    var singleLayerOnly = false
+    var toolpathColorMode: ToolpathSceneBuilder.ColorMode = .layerRainbow
+    var showsAxisGizmo = false
+    var showsBedGrid = false
+}
+
 @MainActor
 class PreviewViewController: NSViewController, @preconcurrency QLPreviewingController {
     /// File-size threshold below which we skip the embedded-thumbnail path entirely
     /// and load the 3D scene directly. Small 3MFs parse in well under a second.
     private static let autoLoad3DSizeThreshold: Int64 = 2 * 1024 * 1024 // 2 MB
 
-    private var fileSizeBytes: Int64 = 0
+    private var state = PreviewContentState()
     /// Set for `.3mf` previews only.
     private var archiveSession: PreviewArchiveSession?
-    /// Bambu/Orca plate JSON by plate number, fetched lazily on `archiveSession`.
-    private var plateInfoByNumber: [Int: BambuPlateInfo] = [:]
-    private var plateInfoRequested: Set<Int> = []
-    /// Stats currently shown in the HUD, so late plate JSON can be merged without re-walking the mesh.
-    private var hudStats: HUDStats?
-    private var loadedMesh: MeshData?
-    private var loadedToolpath: ToolpathData?
+
     private weak var scnView: ZoomSCNView?
     private weak var hudView: HUDOverlay?
     private weak var helpView: HelpOverlay?
     private weak var helpClickRecognizer: NSClickGestureRecognizer?
-    /// Embedded plate thumbnails (Bambu/Orca 3MFs). Empty for non-plate files.
-    private var plates: [ThreeMFExtractor.PlateThumbnail] = []
-    private var currentPlateIndex: Int = 0
-    /// Geometry-level plates for the active 3D scene (multi-plate Bambu/Orca 3MFs). Drives
-    /// plate switching in 3D mode, distinct from the PNG-thumbnail `plates` used pre-load.
-    private var meshPlates: [PlateInfo] = []
     private weak var plateImageView: NSImageView?
     private weak var plateLabel: NSTextField?
-    /// Visible scene helpers (toggleable).
+    private weak var show3DButton: Show3DButton?
     private var axisGizmoNode: SCNNode?
     private var bedGridNode: SCNNode?
-    /// G-code-specific scene state.
     private weak var toolpathModelNode: SCNNode?
     private weak var layerScrubber: LayerScrubber?
     private var animationTask: Task<Void, Never>?
-    private var toolpathColorMode: ToolpathSceneBuilder.ColorMode = .layerRainbow
+
     /// Bumped when a new preview starts so in-flight background parses cannot mutate UI after dismiss.
     private var previewLoadGeneration: UInt64 = 0
-    /// Cancellation for the parse owning `previewLoadGeneration`. Superseding or dismissing a
-    /// preview cancels it so the worker stops rather than finishing a result nobody will see.
+    /// Cancellation for the parse owning `previewLoadGeneration`.
     private var previewCancellation: ParseCancellation?
 
-    /// Identity of one preview load: the generation that gates UI updates, and the token that
-    /// stops the parse itself.
     private struct PreviewLoad: Sendable {
         let generation: UInt64
         let cancellation: ParseCancellation
     }
 
-    private func beginPreviewLoad() -> PreviewLoad {
+    private func beginPreviewLoad(preservingArchiveSession: Bool = false) -> PreviewLoad {
         endPreviewLoad()
+        teardownActiveViews(preservingArchiveSession: preservingArchiveSession)
+        let load = PreviewLoad(generation: previewLoadGeneration, cancellation: ParseCancellation())
+        previewCancellation = load.cancellation
+        return load
+    }
+
+    private func teardownActiveViews(preservingArchiveSession: Bool) {
         animationTask?.cancel()
         animationTask = nil
         if let recognizer = helpClickRecognizer {
@@ -108,12 +133,21 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             helpClickRecognizer = nil
         }
         helpView = nil
-        view.subviews.forEach { $0.removeFromSuperview() }
+        scnView?.scene = nil
+        scnView = nil
+        hudView = nil
+        plateImageView = nil
+        plateLabel = nil
+        show3DButton = nil
+        toolpathModelNode = nil
+        layerScrubber = nil
         axisGizmoNode = nil
         bedGridNode = nil
-        let load = PreviewLoad(generation: previewLoadGeneration, cancellation: ParseCancellation())
-        previewCancellation = load.cancellation
-        return load
+        if !preservingArchiveSession {
+            archiveSession = nil
+            state = PreviewContentState()
+            view.subviews.forEach { $0.removeFromSuperview() }
+        }
     }
 
     private func endPreviewLoad() {
@@ -129,6 +163,8 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     override func viewWillDisappear() {
         super.viewWillDisappear()
         endPreviewLoad()
+        // Release mesh/toolpath buffers and close the 3MF archive FD as soon as Quick Look closes.
+        teardownActiveViews(preservingArchiveSession: false)
     }
 
     override func loadView() {
@@ -142,7 +178,6 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     /// Returns true if the event was handled. Used by both KeyableView (thumbnail mode)
     /// and ZoomSCNView (3D mode) so the same shortcuts work in both views.
     fileprivate func handleRootKeyDown(event: NSEvent) -> Bool {
-        // Plate-cycling arrow keys work whenever plates are loaded, regardless of mode.
         let key = Int(event.keyCode)
         if key == 123 {
             cyclePlate(-1); return true
@@ -150,17 +185,29 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         if key == 124 {
             cyclePlate(+1); return true
         } // right arrow
-        // Layer-stepping arrow keys (G-code mode). No-op outside G-code preview.
         if key == 126 {
             stepLayer(+1); return layerScrubber != nil
         } // up arrow
         if key == 125 {
             stepLayer(-1); return layerScrubber != nil
         } // down arrow
+        if key == 36 || key == 76 { // Return / Keypad Enter
+            if let button = show3DButton {
+                show3DButtonTapped(button)
+                return true
+            }
+        }
 
         guard let chars = event.charactersIgnoringModifiers, !chars.isEmpty else { return false }
         switch chars.lowercased() {
         case "?": toggleHelp(); return true
+        case "i": toggleHUD(); return hudView != nil
+        case "l":
+            if layerScrubber != nil {
+                toggleSingleLayerMode()
+                return true
+            }
+            return false
         case "p":
             if layerScrubber != nil {
                 toggleToolpathAnimation()
@@ -172,36 +219,35 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 
     func preparePreviewOfFile(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
-        let load = beginPreviewLoad()
+        let load = beginPreviewLoad(preservingArchiveSession: false)
         let loadGeneration = load.generation
         let cancellation = load.cancellation
-        fileSizeBytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init) ?? 0
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init) ?? 0
+        state.fileSizeBytes = fileSize
         let ext = url.pathExtension.lowercased()
-        archiveSession = nil
-        plates = []
-        currentPlateIndex = 0
-        plateInfoByNumber = [:]
-        plateInfoRequested = []
-        hudStats = nil
-        log.debug("preparePreviewOfFile ext=\(ext, privacy: .public) size=\(self.fileSizeBytes)")
+        log.debug("preparePreviewOfFile ext=\(ext, privacy: .public) size=\(fileSize)")
 
-        // QuickLook gives us a non-Sendable completion handler. We always invoke it
-        // exactly once from the main queue, so it's safe to ship across concurrency
-        // domains via nonisolated(unsafe).
         nonisolated(unsafe) let h = handler
 
         switch ext {
         case "3mf":
             let session = PreviewArchiveSession(url: url)
             archiveSession = session
-            prepare3MFPreview(session: session, load: load, handler: handler)
+            prepare3MFPreview(session: session, load: load, fileSize: fileSize, handler: handler)
         case "stl":
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let mesh = try STLParser.parseMesh(from: url, limits: .quickLook, cancellation: cancellation)
+                    let prepared = try Self.prepareMeshScene(
+                        from: mesh,
+                        plateIndex: 0,
+                        fileSize: fileSize,
+                        cancellation: cancellation
+                    )
+                    try cancellation.check()
                     DispatchQueue.main.async {
                         if self.isPreviewLoadCurrent(loadGeneration) {
-                            self.show3DScene(from: mesh)
+                            self.showPreparedMeshScene(prepared)
                         }
                         h(nil)
                     }
@@ -224,9 +270,12 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                         outputSegmentBudget: ResourceLimits.quickLook.previewGCodeSegments,
                         computesStatistics: true
                     )
+                    let scene = ToolpathSceneBuilder.buildScene(from: toolpath)
+                    let prepared = PreparedToolpathScene(toolpath: toolpath, scene: scene)
+                    try cancellation.check()
                     DispatchQueue.main.async {
                         if self.isPreviewLoadCurrent(loadGeneration) {
-                            self.showToolpathScene(from: toolpath)
+                            self.showPreparedToolpathScene(prepared)
                         }
                         h(nil)
                     }
@@ -245,54 +294,71 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         }
     }
 
-    /// Renders a G-code toolpath in the SCNView. Mirrors `show3DScene` but uses
-    /// `ToolpathSceneBuilder` and skips mesh-only HUD stats.
-    private func showToolpathScene(from toolpath: ToolpathData) {
-        log.debug("showToolpathScene segments=\(toolpath.segments.count) layers=\(toolpath.layerCount)")
-        loadedToolpath = toolpath
-        let scene = ToolpathSceneBuilder.buildScene(from: toolpath)
-        let scnView = ZoomSCNView()
-        scnView.scene = scene
-        scnView.allowsCameraControl = true
-        scnView.autoenablesDefaultLighting = false
-        scnView.backgroundColor = .windowBackgroundColor
-        scnView.antialiasingMode = .multisampling2X
-        scnView.defaultCameraController.interactionMode = .orbitTurntable
-        scnView.translatesAutoresizingMaskIntoConstraints = false
-        scnView.keyDownHandler = { [weak self] event in
-            self?.handleSceneKeyDown(event: event) ?? false
+    /// Computes submesh, per-plate normals, single-walk statistics, and `SCNScene` off the main thread.
+    /// Computing normals on `displayMesh` rather than across all plates at once cuts normal calculation
+    /// by up to N× on multi-plate 3MF archives and keeps per-plate vertex counts inside the parallel
+    /// scratch budget.
+    private nonisolated static func prepareMeshScene(
+        from mesh: MeshData,
+        plateIndex: Int,
+        fileSize: Int64,
+        bambuPlate: BambuPlateInfo? = nil,
+        cancellation: ParseCancellation? = nil,
+        normalProgress: ((Float) -> Void)? = nil
+    ) throws -> PreparedMeshScene {
+        var displayMesh = mesh.plates.count > 1 ? mesh.submesh(plateIndex: plateIndex) : mesh
+        if displayMesh.normals == nil {
+            try displayMesh.computeNormals(progress: normalProgress, cancellation: cancellation)
         }
-        view.addSubview(scnView)
-        NSLayoutConstraint.activate([
-            scnView.topAnchor.constraint(equalTo: view.topAnchor),
-            scnView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            scnView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scnView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-        ])
+        let stats = displayMesh.statistics()
+        let scene = SceneBuilder.buildScene(from: displayMesh, precomputedBounds: stats.boundingBox)
+        let hud = HUDStats(
+            triangleCount: displayMesh.indices.count / 3,
+            vertexCount: displayMesh.vertices.count,
+            dimensionsMM: stats.boundingBox.dimensions,
+            volumeMM3: stats.volume,
+            fileSize: fileSize,
+            metadata: displayMesh.metadata,
+            bambuPlate: bambuPlate,
+            materials: displayMesh.materials
+        )
+        return PreparedMeshScene(
+            fullMesh: mesh,
+            displayBounds: stats.boundingBox,
+            scene: scene,
+            stats: hud
+        )
+    }
+
+    /// Renders a prepared G-code toolpath scene in the `ZoomSCNView`.
+    private func showPreparedToolpathScene(_ prepared: PreparedToolpathScene) {
+        let toolpath = prepared.toolpath
+        let scene = prepared.scene
+        log.debug("showToolpathScene segments=\(toolpath.segments.count) layers=\(toolpath.layerCount)")
+        state.loadedToolpath = toolpath
+        state.activeMeshBounds = toolpath.boundingBox
+        state.defaultCameraPosition = scene.rootNode.childNode(withName: "camera", recursively: true)?.position
+
+        let scnView = makeConfiguredSceneView(scene: scene)
         self.scnView = scnView
         toolpathModelNode = scene.rootNode.childNode(withName: "toolpath", recursively: false)
 
-        // HUD shared with mesh previews — populated with toolpath-specific lines.
-        let hud = HUDOverlay()
-        hud.translatesAutoresizingMaskIntoConstraints = false
+        let hud = makePinnedHUD()
         hud.update(toolpathStats: makeToolpathStats(for: toolpath))
-        hud.onClose = { [weak self] in self?.toggleHUD() }
-        view.addSubview(hud)
-        NSLayoutConstraint.activate([
-            hud.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
-            hud.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
-        ])
         hudView = hud
 
         addHelpBadge()
 
-        // Layer scrubber pinned to the bottom for multi-layer toolpaths.
         if toolpath.layerCount > 1 {
             let scrubber = LayerScrubber(layerCount: toolpath.layerCount)
             scrubber.translatesAutoresizingMaskIntoConstraints = false
+            scrubber.singleLayerOnly = state.singleLayerOnly
             scrubber.setLayer(toolpath.layerCount - 1)
             scrubber.onChange = { [weak self] layer in
-                self?.setVisibleToolpathLayers(through: layer)
+                self?.applyVisibleToolpathLayer(layer)
+            }
+            scrubber.onToggleSingleLayer = { [weak self] in
+                self?.toggleSingleLayerMode()
             }
             view.addSubview(scrubber)
             NSLayoutConstraint.activate([
@@ -308,68 +374,75 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         }
     }
 
-    /// Shows layers `0...layer` by toggling `isHidden` on per-layer child nodes.
-    private func setVisibleToolpathLayers(through layer: Int) {
+    private func applyVisibleToolpathLayer(_ layer: Int) {
         guard let node = toolpathModelNode else { return }
-        ToolpathSceneBuilder.setVisibleLayers(through: max(0, layer), on: node)
+        let clamped = max(0, layer)
+        if state.singleLayerOnly {
+            ToolpathSceneBuilder.setVisibleLayers(range: clamped ... clamped, on: node)
+        } else {
+            ToolpathSceneBuilder.setVisibleLayers(through: clamped, on: node)
+        }
+    }
+
+    private func toggleSingleLayerMode() {
+        guard let scrubber = layerScrubber else { return }
+        state.singleLayerOnly.toggle()
+        scrubber.singleLayerOnly = state.singleLayerOnly
+        applyVisibleToolpathLayer(scrubber.currentLayer)
     }
 
     /// Cycles the toolpath color mode (`c` key). Rebuilds per-layer geometries once.
     private func cycleToolpathColorMode() {
-        guard let toolpath = loadedToolpath, let node = toolpathModelNode else { return }
+        guard let toolpath = state.loadedToolpath, let node = toolpathModelNode else { return }
         let order: [ToolpathSceneBuilder.ColorMode] = [
             .layerRainbow, .travelVsExtrusion, .feedrate, .uniform,
         ]
-        let nextIndex = (order.firstIndex(of: toolpathColorMode) ?? 0) + 1
-        toolpathColorMode = order[nextIndex % order.count]
-        ToolpathSceneBuilder.applyColorMode(toolpathColorMode, to: node, toolpath: toolpath)
-        // Refresh the HUD label so the new mode appears under "Color Mode".
+        let nextIndex = (order.firstIndex(of: state.toolpathColorMode) ?? 0) + 1
+        state.toolpathColorMode = order[nextIndex % order.count]
+        ToolpathSceneBuilder.applyColorMode(state.toolpathColorMode, to: node, toolpath: toolpath)
         if let hud = hudView {
             hud.update(toolpathStats: makeToolpathStats(for: toolpath))
         }
     }
 
     private func makeToolpathStats(for toolpath: ToolpathData) -> ToolpathHUDStats {
-        let modeLabel = switch toolpathColorMode {
+        let modeLabel = switch state.toolpathColorMode {
         case .layerRainbow: String(localized: "Layer rainbow")
         case .travelVsExtrusion: String(localized: "Travel vs extrusion")
         case .feedrate: String(localized: "Feedrate heatmap")
         case .uniform: String(localized: "Uniform")
         }
         return ToolpathHUDStats(
-            segmentCount: toolpath.segments.count,
+            segmentCount: toolpath.totalSegmentCount,
             layerCount: toolpath.layerCount,
             totalExtrudedMM: toolpath.totalExtrudedMM,
             totalTravelMM: toolpath.totalTravelMM,
             estimatedSeconds: toolpath.estimatedSeconds,
             dimensionsMM: toolpath.boundingBox.dimensions,
-            fileSize: fileSizeBytes,
+            fileSize: state.fileSizeBytes,
             colorMode: modeLabel
         )
     }
 
-    /// Steps the layer scrubber by `delta`. No-op if no scrubber is present (STL/3MF preview).
+    /// Steps the layer scrubber by `delta`. No-op if no scrubber is present.
     private func stepLayer(_ delta: Int) {
         guard let scrubber = layerScrubber else { return }
         let next = scrubber.currentLayer + delta
         scrubber.setLayer(next)
-        setVisibleToolpathLayers(through: scrubber.currentLayer)
+        applyVisibleToolpathLayer(scrubber.currentLayer)
     }
 
-    /// Toggles an animation that sweeps the scrubber from layer 0 to top over ~3 seconds.
-    /// Uses a MainActor Task with `Task.sleep` instead of Timer so the per-tick closure
-    /// is naturally main-actor-isolated under Swift 6 strict concurrency.
     private func toggleToolpathAnimation() {
         if let task = animationTask {
             task.cancel()
             animationTask = nil
             return
         }
-        guard let scrubber = layerScrubber, let toolpath = loadedToolpath else { return }
+        guard let scrubber = layerScrubber, let toolpath = state.loadedToolpath else { return }
         let total = toolpath.layerCount
         guard total > 1 else { return }
         scrubber.setLayer(0)
-        setVisibleToolpathLayers(through: 0)
+        applyVisibleToolpathLayer(0)
         let stepSize = max(1, total / 90)
 
         animationTask = Task { @MainActor [weak self] in
@@ -383,7 +456,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 }
                 let next = min(total - 1, scrubber.currentLayer + stepSize)
                 scrubber.setLayer(next)
-                self.setVisibleToolpathLayers(through: next)
+                self.applyVisibleToolpathLayer(next)
             }
             self?.animationTask = nil
         }
@@ -392,34 +465,31 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     private func prepare3MFPreview(
         session: PreviewArchiveSession,
         load: PreviewLoad,
+        fileSize: Int64,
         handler: @escaping (Error?) -> Void
     ) {
-        // Same Sendable opt-out as preparePreviewOfFile — handler is always called from main.
         nonisolated(unsafe) let h = handler
         let loadGeneration = load.generation
 
-        // For small 3MFs, parsing the full mesh is fast enough that the embedded-thumbnail
-        // detour is unnecessary friction. Load 3D directly.
-        if fileSizeBytes > 0, fileSizeBytes < Self.autoLoad3DSizeThreshold {
-            load3MFScene(session: session, load: load, handler: handler)
+        if fileSize > 0, fileSize < Self.autoLoad3DSizeThreshold {
+            load3MFScene(session: session, load: load, fileSize: fileSize, handler: handler)
             return
         }
 
-        // Larger files: enumerate plates (Bambu/Orca 3MFs) so the user can cycle through
-        // them with arrow keys before paying the cost of full 3D mesh parsing. Lazy: the
-        // refs are cheap (paths only); PNG bytes are extracted on demand.
         session.async { archive in
             var plates: [ThreeMFExtractor.PlateThumbnail] = []
             var image: CGImage?
+            var firstPlateInfo: BambuPlateInfo?
             if let archive {
                 plates = ThreeMFExtractor.listPlates(from: archive)
                 if let first = plates.first, let data = try? ThreeMFExtractor.extractPlate(first, from: archive) {
                     image = SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: previewImageMaxPixelSize)
                 }
-                // Fall back to the legacy single-thumbnail extractor when no plate decoded.
                 if image == nil, let data = try? ThreeMFExtractor.extractThumbnail(from: archive) {
                     image = SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: previewImageMaxPixelSize)
                 }
+                let firstIdx = plates.first?.index ?? 1
+                firstPlateInfo = ThreeMFExtractor.extractPlateInfo(plateIndex: firstIdx, from: archive)
             }
             DispatchQueue.main.async {
                 guard self.isPreviewLoadCurrent(loadGeneration) else {
@@ -427,33 +497,46 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                     return
                 }
                 guard let image else {
-                    // No thumbnail at all — fall back to direct 3D load.
-                    self.load3MFScene(session: session, load: load, handler: h)
+                    self.load3MFScene(session: session, load: load, fileSize: fileSize, handler: h)
                     return
                 }
-                self.plates = plates
-                self.currentPlateIndex = 0
+                self.state.plates = plates
+                self.state.currentPlateIndex = 0
+                let plateNum = plates.first?.index ?? 1
+                if let firstPlateInfo {
+                    self.state.plateInfoByNumber[plateNum] = firstPlateInfo
+                }
+                self.state.plateInfoRequested.insert(plateNum)
+
                 self.showImage(NSImage(cgImage: image, size: .zero))
+
+                let hud = self.makePinnedHUD()
+                hud.updatePlatePreview(
+                    fileSize: fileSize,
+                    plateNumber: 1,
+                    plateCount: max(1, plates.count),
+                    bambuPlate: firstPlateInfo
+                )
+                self.hudView = hud
+                self.addHelpBadge()
+
                 if plates.count > 1 {
                     self.showPlateLabel()
-                    // Quick Look chrome usually owns first responder by the time we get here,
-                    // so the root view's opportunistic claim in viewDidMoveToWindow doesn't fire.
-                    // Force it now so the ← → arrow keys actually reach our keyDownHandler.
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        self.view.window?.makeFirstResponder(self.view)
-                    }
                 }
                 self.showShow3DButton()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.view.window?.makeFirstResponder(self.view)
+                }
                 h(nil)
             }
         }
     }
 
-    /// Parses the 3MF on the archive session and shows it, calling `handler` exactly once.
     private func load3MFScene(
         session: PreviewArchiveSession,
         load: PreviewLoad,
+        fileSize: Int64,
         handler: @escaping (Error?) -> Void
     ) {
         nonisolated(unsafe) let h = handler
@@ -465,11 +548,26 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 let mesh = try ThreeMFMeshParser.parseMesh(
                     from: archive,
                     limits: .quickLook,
+                    cancellation: cancellation,
+                    computesNormals: false
+                )
+                let plateNum = mesh.plates.first?.id ?? 1
+                let plateInfo = ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive)
+                let prepared = try Self.prepareMeshScene(
+                    from: mesh,
+                    plateIndex: 0,
+                    fileSize: fileSize,
+                    bambuPlate: plateInfo,
                     cancellation: cancellation
                 )
+                try cancellation.check()
                 DispatchQueue.main.async {
                     if self.isPreviewLoadCurrent(loadGeneration) {
-                        self.show3DScene(from: mesh)
+                        if let plateInfo {
+                            self.state.plateInfoByNumber[plateNum] = plateInfo
+                        }
+                        self.state.plateInfoRequested.insert(plateNum)
+                        self.showPreparedMeshScene(prepared)
                     }
                     h(nil)
                 }
@@ -530,17 +628,16 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 
     private func plateLabelText() -> String {
-        // 3D mode labels with the geometry plates (and their names); thumbnail mode counts PNGs.
-        if scnView != nil, meshPlates.count > 1 {
+        if scnView != nil, state.meshPlates.count > 1 {
             let base = String(
                 format: String(localized: "Plate %d / %d"),
-                currentPlateIndex + 1, meshPlates.count
+                state.currentPlateIndex + 1, state.meshPlates.count
             )
-            let name = meshPlates[safe: currentPlateIndex]?.name ?? ""
+            let name = state.meshPlates[safe: state.currentPlateIndex]?.name ?? ""
             return name.isEmpty ? base : "\(base) · \(name)"
         }
-        let n = plates.count
-        let i = currentPlateIndex + 1
+        let n = state.plates.count
+        let i = state.currentPlateIndex + 1
         return String(
             format: String(localized: "Plate %d / %d"),
             i, n
@@ -548,19 +645,27 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 
     private func cyclePlate(_ direction: Int) {
-        // 3D mode: rebuild the scene for the newly-selected plate.
-        if scnView != nil, meshPlates.count > 1 {
-            currentPlateIndex = (currentPlateIndex + direction + meshPlates.count) % meshPlates.count
+        if scnView != nil, state.meshPlates.count > 1 {
+            state.currentPlateIndex = (state.currentPlateIndex + direction + state.meshPlates.count)
+                % state.meshPlates.count
             rebuildPlateScene()
             plateLabel?.stringValue = plateLabelText()
             return
         }
-        // 2D thumbnail mode: swap the embedded plate PNG once it is decoded off the main thread.
-        guard plates.count > 1, let session = archiveSession else { return }
-        let next = (currentPlateIndex + direction + plates.count) % plates.count
-        currentPlateIndex = next
+        guard state.plates.count > 1, let session = archiveSession else { return }
+        let next = (state.currentPlateIndex + direction + state.plates.count) % state.plates.count
+        state.currentPlateIndex = next
         plateLabel?.stringValue = plateLabelText()
-        let plate = plates[next]
+        let plate = state.plates[next]
+        let plateNum = plate.index ?? (next + 1)
+        hudView?.updatePlatePreview(
+            fileSize: state.fileSizeBytes,
+            plateNumber: next + 1,
+            plateCount: state.plates.count,
+            bambuPlate: state.plateInfoByNumber[plateNum]
+        )
+        requestPlateInfo(plateNumber: plateNum)
+
         session.async { archive in
             guard let archive,
                   let data = try? ThreeMFExtractor.extractPlate(plate, from: archive),
@@ -569,7 +674,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             DispatchQueue.main.async {
                 guard self.archiveSession === session,
                       self.scnView == nil,
-                      self.plates[safe: self.currentPlateIndex] == plate
+                      self.state.plates[safe: self.state.currentPlateIndex] == plate
                 else { return }
                 self.plateImageView?.image = NSImage(cgImage: image, size: .zero)
             }
@@ -588,15 +693,22 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             button.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             button.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
         ])
+        show3DButton = button
     }
 
     @objc private func show3DButtonTapped(_ sender: NSView) {
         guard let session = archiveSession else { return }
-        let load = beginPreviewLoad()
+        let selectedPlateIndex = state.currentPlateIndex
+        let fileSize = state.fileSizeBytes
+        let existingPlateInfos = state.plateInfoByNumber
+
+        endPreviewLoad()
+        let load = PreviewLoad(generation: previewLoadGeneration, cancellation: ParseCancellation())
+        previewCancellation = load.cancellation
         let loadGeneration = load.generation
         let cancellation = load.cancellation
 
-        // Replace button with progress overlay
+        show3DButton = nil
         sender.removeFromSuperview()
         let overlay = LoadingOverlay()
         overlay.translatesAutoresizingMaskIntoConstraints = false
@@ -619,14 +731,33 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                     from: archive,
                     limits: .quickLook,
                     cancellation: cancellation,
-                    progress: progressCallback
+                    computesNormals: false,
+                    progress: { frac in progressCallback(0.85 * frac) }
                 )
+                let initialIdx = mesh.plates.indices.contains(selectedPlateIndex) ? selectedPlateIndex : 0
+                let plateNum = mesh.plates[safe: initialIdx]?.id ?? (initialIdx + 1)
+                let plateInfo = existingPlateInfos[plateNum]
+                    ?? ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive)
+                let prepared = try Self.prepareMeshScene(
+                    from: mesh,
+                    plateIndex: initialIdx,
+                    fileSize: fileSize,
+                    bambuPlate: plateInfo,
+                    cancellation: cancellation,
+                    normalProgress: { frac in progressCallback(0.85 + 0.15 * frac) }
+                )
+                try cancellation.check()
                 DispatchQueue.main.async {
                     guard self.isPreviewLoadCurrent(loadGeneration) else { return }
-                    for subview in self.view.subviews {
-                        subview.removeFromSuperview()
+                    self.view.subviews.forEach { $0.removeFromSuperview() }
+                    self.plateImageView = nil
+                    self.plateLabel = nil
+                    self.hudView = nil
+                    if let plateInfo {
+                        self.state.plateInfoByNumber[plateNum] = plateInfo
                     }
-                    self.show3DScene(from: mesh)
+                    self.state.plateInfoRequested.insert(plateNum)
+                    self.showPreparedMeshScene(prepared, initialPlateIndex: initialIdx)
                 }
             } catch {
                 log.error("3MF Show3D parse failed: \(error.localizedDescription, privacy: .public)")
@@ -640,30 +771,36 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     private func replaceOverlayWithError(overlay: NSView, error: Error) {
         overlay.removeFromSuperview()
+        let container = NSVisualEffectView()
+        container.material = .hudWindow
+        container.blendingMode = .withinWindow
+        container.state = .active
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 6
+        container.translatesAutoresizingMaskIntoConstraints = false
+
         let label = NSTextField(labelWithString: String(
             format: String(localized: "Failed to load 3D — %@"),
             error.localizedDescription
         ))
         label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        label.textColor = .secondaryLabelColor
+        label.textColor = .labelColor
         label.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(label)
+        container.addSubview(label)
+        view.addSubview(container)
         NSLayoutConstraint.activate([
-            label.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
-            label.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+            container.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            container.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
         ])
     }
 
     // MARK: - View builders
 
-    private func show3DScene(from mesh: MeshData) {
-        log.debug("show3DScene vertices=\(mesh.vertices.count) tris=\(mesh.indices.count / 3)")
-        loadedMesh = mesh
-        meshPlates = mesh.plates
-        currentPlateIndex = 0
-        // Multi-plate Bambu/Orca files render one plate at a time (default: plate 1).
-        let displayMesh = meshPlates.count > 1 ? mesh.submesh(plateIndex: 0) : mesh
-        let scene = SceneBuilder.buildScene(from: displayMesh)
+    private func makeConfiguredSceneView(scene: SCNScene) -> ZoomSCNView {
         let scnView = ZoomSCNView()
         scnView.scene = scene
         scnView.allowsCameraControl = true
@@ -682,9 +819,10 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             scnView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scnView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
-        self.scnView = scnView
+        return scnView
+    }
 
-        // HUD overlay — pinned (no auto-fade). Dismissable via `i`, `?` overlay, or its × button.
+    private func makePinnedHUD() -> HUDOverlay {
         let hud = HUDOverlay()
         hud.translatesAutoresizingMaskIntoConstraints = false
         hud.onClose = { [weak self] in self?.toggleHUD() }
@@ -693,37 +831,67 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             hud.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
             hud.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
         ])
+        return hud
+    }
+
+    private func showPreparedMeshScene(_ prepared: PreparedMeshScene, initialPlateIndex: Int = 0) {
+        let mesh = prepared.fullMesh
+        log.debug("show3DScene vertices=\(mesh.vertices.count) tris=\(mesh.indices.count / 3)")
+        state.loadedMesh = mesh
+        state.meshPlates = mesh.plates
+        state.currentPlateIndex = initialPlateIndex
+        state.activeMeshBounds = prepared.displayBounds
+        state.defaultCameraPosition = prepared.scene.rootNode
+            .childNode(withName: "camera", recursively: true)?.position
+
+        let scnView = makeConfiguredSceneView(scene: prepared.scene)
+        self.scnView = scnView
+
+        let hud = makePinnedHUD()
         hudView = hud
-        updateHUD(for: displayMesh)
+        state.hudStats = prepared.stats
+        hud.update(stats: prepared.stats)
+        requestPlateInfo(plateNumber: currentPlateNumber)
 
         addHelpBadge()
 
-        // Multi-plate file: show the plate label + chevrons so ← → cycling is discoverable.
-        if meshPlates.count > 1 {
+        if state.meshPlates.count > 1 {
             showPlateLabel()
         }
 
-        // Make the SCNView first responder so it receives key events.
         DispatchQueue.main.async { [weak scnView] in
             scnView?.window?.makeFirstResponder(scnView)
         }
     }
 
-    /// Rebuilds the active 3D scene to show `currentPlateIndex`'s geometry, reframing to it.
-    /// Used when cycling plates in 3D mode.
+    /// Rebuilds the active 3D scene to show `currentPlateIndex`'s geometry, preserving
+    /// bed-grid and axis-gizmo toggle states across plates.
     private func rebuildPlateScene() {
-        guard let mesh = loadedMesh, let scnView, meshPlates.count > 1 else { return }
-        let displayMesh = mesh.submesh(plateIndex: currentPlateIndex)
-        let scene = SceneBuilder.buildScene(from: displayMesh)
-        scnView.scene = scene
-        if let cam = scene.rootNode.childNode(withName: "camera", recursively: true) {
+        guard let mesh = state.loadedMesh, let scnView, state.meshPlates.count > 1,
+              let prepared = try? Self.prepareMeshScene(
+                  from: mesh,
+                  plateIndex: state.currentPlateIndex,
+                  fileSize: state.fileSizeBytes,
+                  bambuPlate: state.plateInfoByNumber[currentPlateNumber]
+              ) else { return }
+        state.activeMeshBounds = prepared.displayBounds
+        state.defaultCameraPosition = prepared.scene.rootNode
+            .childNode(withName: "camera", recursively: true)?.position
+        scnView.scene = prepared.scene
+        if let cam = prepared.scene.rootNode.childNode(withName: "camera", recursively: true) {
             scnView.pointOfView = cam
         }
-        // The scene was replaced — the optional axis/grid helpers are gone with it; clear the
-        // references so their toggle state stays consistent (treated as off until re-toggled).
         axisGizmoNode = nil
         bedGridNode = nil
-        updateHUD(for: displayMesh)
+        if state.showsAxisGizmo {
+            attachAxisGizmo()
+        }
+        if state.showsBedGrid {
+            attachBedGrid()
+        }
+        state.hudStats = prepared.stats
+        hudView?.update(stats: prepared.stats)
+        requestPlateInfo(plateNumber: currentPlateNumber)
     }
 
     private func showImage(_ image: NSImage) {
@@ -742,56 +910,43 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     // MARK: - HUD
 
-    /// Bambu/Orca plate JSON keyed by the currently-selected plate ID (1-based).
-    /// Works for both <2MB auto-loaded 3D scenes and >=2MB thumbnail-first scenes.
     private var currentPlateNumber: Int {
-        meshPlates[safe: currentPlateIndex]?.id
-            ?? plates[safe: currentPlateIndex]?.index
+        state.meshPlates[safe: state.currentPlateIndex]?.id
+            ?? state.plates[safe: state.currentPlateIndex]?.index
             ?? 1
     }
 
-    private func updateHUD(for mesh: MeshData) {
-        // Single-walk bbox+volume — avoids two O(N) passes over `vertices`.
-        let stats = mesh.statistics()
-        let hudStats = HUDStats(
-            triangleCount: mesh.indices.count / 3,
-            vertexCount: mesh.vertices.count,
-            dimensionsMM: stats.boundingBox.dimensions,
-            volumeMM3: stats.volume,
-            fileSize: fileSizeBytes,
-            metadata: mesh.metadata,
-            bambuPlate: plateInfoByNumber[currentPlateNumber],
-            materials: mesh.materials
-        )
-        self.hudStats = hudStats
-        hudView?.update(stats: hudStats)
-        requestPlateInfo(plateNumber: currentPlateNumber)
-    }
-
-    /// Reads the plate JSON on the archive session, then merges it into the HUD if that
-    /// plate is still the one shown.
     private func requestPlateInfo(plateNumber: Int) {
-        guard let session = archiveSession, plateInfoRequested.insert(plateNumber).inserted else { return }
+        guard let session = archiveSession, state.plateInfoRequested.insert(plateNumber).inserted else { return }
         session.async { archive in
             guard let archive,
                   let info = ThreeMFExtractor.extractPlateInfo(plateIndex: plateNumber, from: archive)
             else { return }
             DispatchQueue.main.async {
                 guard self.archiveSession === session else { return }
-                self.plateInfoByNumber[plateNumber] = info
-                guard self.currentPlateNumber == plateNumber, let stats = self.hudStats else { return }
-                let merged = HUDStats(
-                    triangleCount: stats.triangleCount,
-                    vertexCount: stats.vertexCount,
-                    dimensionsMM: stats.dimensionsMM,
-                    volumeMM3: stats.volumeMM3,
-                    fileSize: stats.fileSize,
-                    metadata: stats.metadata,
-                    bambuPlate: info,
-                    materials: stats.materials
-                )
-                self.hudStats = merged
-                self.hudView?.update(stats: merged)
+                self.state.plateInfoByNumber[plateNumber] = info
+                guard self.currentPlateNumber == plateNumber else { return }
+                if let stats = self.state.hudStats {
+                    let merged = HUDStats(
+                        triangleCount: stats.triangleCount,
+                        vertexCount: stats.vertexCount,
+                        dimensionsMM: stats.dimensionsMM,
+                        volumeMM3: stats.volumeMM3,
+                        fileSize: stats.fileSize,
+                        metadata: stats.metadata,
+                        bambuPlate: info,
+                        materials: stats.materials
+                    )
+                    self.state.hudStats = merged
+                    self.hudView?.update(stats: merged)
+                } else if self.scnView == nil {
+                    self.hudView?.updatePlatePreview(
+                        fileSize: self.state.fileSizeBytes,
+                        plateNumber: self.state.currentPlateIndex + 1,
+                        plateCount: max(1, self.state.plates.count),
+                        bambuPlate: info
+                    )
+                }
             }
         }
     }
@@ -825,9 +980,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     // MARK: - Key handling (called from ZoomSCNView)
 
-    /// Returns true if event was handled. Called from ZoomSCNView when a 3D scene is showing.
     fileprivate func handleSceneKeyDown(event: NSEvent) -> Bool {
-        // Shared root shortcuts (?, arrows) take precedence so they work in 3D mode too.
         if handleRootKeyDown(event: event) {
             return true
         }
@@ -835,12 +988,13 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         guard let chars = event.charactersIgnoringModifiers, !chars.isEmpty else { return false }
         let c = chars.lowercased()
         switch c {
-        case "i": toggleHUD(); return true
+        case "r", "0": resetCamera(); return true
+        case "o": toggleOrthographic(); return true
         case "w": toggleWireframe(); return true
         case "g": toggleBedGrid(); return true
         case "a": toggleAxisGizmo(); return true
         case "c":
-            if loadedToolpath != nil {
+            if state.loadedToolpath != nil {
                 cycleToolpathColorMode()
                 return true
             }
@@ -858,8 +1012,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     // MARK: - Wireframe toggle
 
     private func toggleWireframe() {
-        // Wireframe only applies to triangle meshes, not G-code line toolpaths or helpers.
-        guard loadedToolpath == nil,
+        guard state.loadedToolpath == nil,
               let scene = scnView?.scene,
               let modelNode = scene.rootNode.childNode(withName: "model", recursively: false),
               let geometry = modelNode.geometry
@@ -868,43 +1021,59 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         let next: SCNFillMode = (current == .fill) ? .lines : .fill
         for material in geometry.materials {
             material.fillMode = next
-            // Wireframe over Phong is hard to read against dark backgrounds —
-            // switch to constant lighting so lines render at full diffuse color
-            // regardless of normal/light geometry. Restore on toggle off.
             material.lightingModel = (next == .lines) ? .constant : .phong
         }
         log.debug("wireframe toggled")
     }
 
-    // MARK: - Camera presets
+    // MARK: - Camera presets, reset, & orthographic toggle
 
     private enum CameraPreset {
         case top, bottom, front, back, left, right
     }
 
-    /// Normalized world-space half-extents of the currently displayed mesh or toolpath
-    /// (after the -90° X rotation from 3D-print Z-up into SceneKit Y-up).
     private func currentWorldHalfExtents() -> simd_float3 {
-        if let scene = scnView?.scene,
-           let modelNode = scene.rootNode.childNode(withName: "model", recursively: false)
-        {
-            let (minB, maxB) = modelNode.boundingBox
-            let sx = Float(maxB.x - minB.x)
-            let sy = Float(maxB.y - minB.y)
-            let sz = Float(maxB.z - minB.z)
-            let maxDim = max(sx, max(sy, sz))
-            guard maxDim > 0 else { return simd_float3(1, 1, 1) }
-            let scale: Float = 2.0 / maxDim
-            return simd_float3(sx, sz, sy) * (0.5 * scale)
-        }
-        if let toolpath = loadedToolpath {
-            let dims = toolpath.boundingBox.max - toolpath.boundingBox.min
+        if let bbox = state.activeMeshBounds {
+            let dims = bbox.max - bbox.min
             let maxDim = max(dims.x, max(dims.y, dims.z))
             guard maxDim > 0 else { return simd_float3(1, 1, 1) }
             let scale: Float = 2.0 / maxDim
             return simd_float3(dims.x, dims.z, dims.y) * (0.5 * scale)
         }
         return simd_float3(1, 1, 1)
+    }
+
+    private func resetCamera() {
+        guard let scnView, let cameraNode = scnView.pointOfView else { return }
+        let position = state.defaultCameraPosition ?? SceneBuilder.fittedCameraPosition(
+            halfExtents: currentWorldHalfExtents(),
+            direction: simd_float3(-2.5, 1.5, 4),
+            fovDegrees: 45,
+            fill: 0.9
+        )
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = reduceMotion ? 0 : 0.35
+        cameraNode.camera?.usesOrthographicProjection = false
+        cameraNode.camera?.fieldOfView = 45
+        cameraNode.position = position
+        cameraNode.look(at: SCNVector3(0, 0, 0))
+        SCNTransaction.commit()
+    }
+
+    private func toggleOrthographic() {
+        guard let cameraNode = scnView?.pointOfView, let camera = cameraNode.camera else { return }
+        let nextOrtho = !camera.usesOrthographicProjection
+        if nextOrtho {
+            let dist = max(0.25, Double(simd_length(cameraNode.simdWorldPosition)))
+            let halfFOV = Double(camera.fieldOfView) * .pi / 360.0
+            let matchedScale = dist * tan(halfFOV)
+            camera.orthographicScale = min(
+                max(matchedScale, ZoomSCNView.minOrthoScale),
+                ZoomSCNView.maxOrthoScale
+            )
+        }
+        camera.usesOrthographicProjection = nextOrtho
     }
 
     private func setCameraPreset(_ preset: CameraPreset) {
@@ -925,11 +1094,12 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             fill: 0.9
         )
 
-        // Respect "Reduce motion" — snap instead of animating.
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         SCNTransaction.begin()
         SCNTransaction.animationDuration = reduceMotion ? 0 : 0.4
-        cameraNode.camera?.fieldOfView = 45
+        if cameraNode.camera?.usesOrthographicProjection == false {
+            cameraNode.camera?.fieldOfView = 45
+        }
         cameraNode.position = position
         cameraNode.look(at: SCNVector3(0, 0, 0))
         SCNTransaction.commit()
@@ -938,8 +1108,6 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     // MARK: - Toggleable scene helpers and help overlay
 
-    /// Circular "?" badge anchored top-right of the scene. Toggles the keyboard cheat sheet
-    /// for users who don't know the `?` shortcut.
     private func addHelpBadge() {
         let button = NSButton()
         button.title = "?"
@@ -979,13 +1147,9 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             help.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             help.centerYAnchor.constraint(equalTo: view.centerYAnchor),
         ])
-        // Click anywhere outside the overlay dismisses it. The overlay's own click is
-        // swallowed by adding the recognizer to the parent view; clicks that hit the
-        // overlay propagate up to it (which doesn't handle clicks → falls through to us).
-        // Filter by hit-test inside the action to ignore clicks on the overlay itself.
         let click = NSClickGestureRecognizer(target: self, action: #selector(dismissHelpIfOutside(_:)))
         click.delaysPrimaryMouseButtonEvents = false
-        help.addGestureRecognizer(NSClickGestureRecognizer()) // swallow clicks on the overlay
+        help.addGestureRecognizer(NSClickGestureRecognizer())
         view.addGestureRecognizer(click)
         helpClickRecognizer = click
         helpView = help
@@ -994,8 +1158,6 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     @objc private func dismissHelpIfOutside(_ recognizer: NSClickGestureRecognizer) {
         guard let help = helpView else { return }
         let point = recognizer.location(in: help)
-        // If the click landed inside the overlay, ignore — the overlay has its own
-        // recognizer that swallowed it. Otherwise dismiss.
         if !help.bounds.contains(point) {
             help.removeFromSuperview()
             helpView = nil
@@ -1005,15 +1167,19 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 
     private func toggleAxisGizmo() {
+        state.showsAxisGizmo.toggle()
         if let existing = axisGizmoNode {
             existing.removeFromParentNode()
             axisGizmoNode = nil
-            return
         }
+        if state.showsAxisGizmo {
+            attachAxisGizmo()
+        }
+    }
+
+    private func attachAxisGizmo() {
         guard let scene = scnView?.scene else { return }
         let node = SceneBuilder.makeAxisGizmoNode()
-        // Pin position to lower-right corner of the active camera while locking world
-        // orientation so the gizmo arrows rotate live as the user orbits the model.
         if let camera = scnView?.pointOfView ?? scene.rootNode.childNode(withName: "camera", recursively: true) {
             node.position = SCNVector3(0.7, -0.55, -2)
             let worldAligned = SCNTransformConstraint.orientationConstraint(inWorldSpace: true) { _, _ in
@@ -1028,11 +1194,17 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 
     private func toggleBedGrid() {
+        state.showsBedGrid.toggle()
         if let existing = bedGridNode {
             existing.removeFromParentNode()
             bedGridNode = nil
-            return
         }
+        if state.showsBedGrid {
+            attachBedGrid()
+        }
+    }
+
+    private func attachBedGrid() {
         guard let scene = scnView?.scene else { return }
         let yOffset = -currentWorldHalfExtents().y
         let node = SceneBuilder.makeBedGridNode(yOffset: yOffset)
@@ -1041,13 +1213,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 }
 
-// HUDStats, HUDOverlay → HUDOverlay.swift
-// keyboardShortcuts, HelpOverlay → HelpOverlay.swift
-// ZoomSCNView, KeyableView → SceneInteractionViews.swift
-// Show3DButton, LoadingOverlay → PreviewOverlays.swift
-
 private extension Array {
-    /// Returns the element at `index` if it's in bounds, else `nil`.
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
     }

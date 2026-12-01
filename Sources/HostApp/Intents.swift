@@ -5,7 +5,7 @@ import SceneKit
 
 /// Returns a textual summary of a .3mf, .stl, or .gcode file. Surface for Siri / Shortcuts.
 struct ShowThreeMFInfo: AppIntent {
-    nonisolated(unsafe) static var title: LocalizedStringResource = "Show 3MF/STL/G-code Info"
+    nonisolated(unsafe) static var title: LocalizedStringResource = "Show threemf File Info"
     nonisolated(unsafe) static var description = IntentDescription(
         "Returns triangle count, vertex count, bounding box, and metadata for a .3mf, .stl, or .gcode file."
     )
@@ -25,21 +25,31 @@ struct ShowThreeMFInfo: AppIntent {
         let summary: String
         switch ext {
         case "gcode":
-            let toolpath = try GCodeParser.parse(from: url, limits: .quickLook)
+            let toolpath = try GCodeParser.parse(
+                from: url,
+                limits: .quickLook,
+                outputSegmentBudget: 0,
+                computesStatistics: true
+            )
             let dims = toolpath.boundingBox.dimensions
             let etaSec = Int(toolpath.estimatedSeconds.rounded())
             summary = String(
                 format: "%@: %d layers, %d segments, %.1f × %.1f × %.1f mm, ~%dh %02dm est.",
                 url.lastPathComponent,
                 toolpath.layerCount,
-                toolpath.segments.count,
+                toolpath.totalSegmentCount,
                 dims.x, dims.y, dims.z,
                 etaSec / 3600, (etaSec % 3600) / 60
             )
         case "stl", "3mf":
             let mesh: MeshData = ext == "stl"
-                ? try STLParser.parseMesh(from: url, limits: .quickLook)
-                : try ThreeMFMeshParser.parseMesh(from: url, limits: .quickLook)
+                ? try STLParser.parseMesh(from: url, limits: .quickLook, computesNormals: false)
+                : try ThreeMFMeshParser.parseMesh(
+                    from: url,
+                    limits: .quickLook,
+                    computesNormals: false,
+                    decodesColors: false
+                )
             let stats = mesh.statistics()
             let dims = stats.boundingBox.dimensions
             var s = String(
@@ -63,7 +73,7 @@ struct ShowThreeMFInfo: AppIntent {
 
 /// Renders a PNG thumbnail of a .3mf, .stl, or .gcode file at a specified size. Surface for Shortcuts.
 struct RenderThreeMFThumbnail: AppIntent {
-    nonisolated(unsafe) static var title: LocalizedStringResource = "Render 3MF/STL/G-code Thumbnail"
+    nonisolated(unsafe) static var title: LocalizedStringResource = "Render threemf Thumbnail"
     nonisolated(unsafe) static var description = IntentDescription(
         "Renders a PNG thumbnail of a .3mf, .stl, or .gcode file at the requested size."
     )
@@ -116,19 +126,9 @@ struct RenderThreeMFThumbnail: AppIntent {
         let pixelSize = CGSize(width: size, height: size)
         let image = renderer.snapshot(atTime: 0, with: pixelSize, antialiasingMode: .multisampling2X)
 
-        let buffer = NSMutableData()
-        guard
-            let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-            let dest = CGImageDestinationCreateWithData(buffer, "public.png" as CFString, 1, nil)
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let pngData = PNGDataEncoder.encode(cg)
         else {
-            throw NSError(
-                domain: "RenderThreeMFThumbnail",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to prepare PNG destination"]
-            )
-        }
-        CGImageDestinationAddImage(dest, cg, nil)
-        guard CGImageDestinationFinalize(dest) else {
             throw NSError(
                 domain: "RenderThreeMFThumbnail",
                 code: 2,
@@ -136,7 +136,7 @@ struct RenderThreeMFThumbnail: AppIntent {
             )
         }
         return .result(value: IntentFile(
-            data: buffer as Data,
+            data: pngData,
             filename: "\(url.deletingPathExtension().lastPathComponent).png"
         ))
     }
@@ -148,13 +148,13 @@ struct ThreeMFAppShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: ShowThreeMFInfo(),
             phrases: ["Show \(.applicationName) info"],
-            shortTitle: "3MF Info",
+            shortTitle: "threemf Info",
             systemImageName: "cube"
         )
         AppShortcut(
             intent: RenderThreeMFThumbnail(),
             phrases: ["Render \(.applicationName) thumbnail"],
-            shortTitle: "3MF Thumbnail",
+            shortTitle: "threemf Thumbnail",
             systemImageName: "photo"
         )
     }

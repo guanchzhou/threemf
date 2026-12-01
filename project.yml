@@ -15,13 +15,21 @@ settings:
     CODE_SIGN_IDENTITY: "Apple Development"
     DEVELOPMENT_TEAM: DDZR8BZJYU
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "1.6.3"
+    MARKETING_VERSION: "1.7.0"
     CURRENT_PROJECT_VERSION: "1"
+    DEAD_CODE_STRIPPING: YES
+  configs:
+    Release:
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      STRIP_STYLE: non-global
+      STRIP_SWIFT_SYMBOLS: YES
+      LLVM_LTO: YES_THIN
 
 packages:
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
-    from: "0.9.19"
+    exactVersion: "0.9.20"
 
 targets:
   ThreeMFQuickLook:
@@ -38,6 +46,9 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Sources/HostApp/HostApp.entitlements
         PRODUCT_NAME: threemf
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
     preBuildScripts:
       - script: |
           GIT_HASH=$(git -C "$SRCROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -79,6 +90,8 @@ targets:
     sources:
       - Sources/PreviewExtension
       - Sources/Shared
+      - path: Sources/HostApp/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.andreymaltsev.3mf-quicklook.preview
@@ -100,6 +113,8 @@ targets:
     sources:
       - Sources/ThumbnailExtension
       - Sources/Shared
+      - path: Sources/HostApp/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.andreymaltsev.3mf-quicklook.thumbnail
@@ -118,6 +133,8 @@ targets:
     platform: macOS
     sources:
       - Sources/FinderSync
+      - path: Sources/HostApp/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.andreymaltsev.3mf-quicklook.findersync
@@ -126,6 +143,9 @@ targets:
         PRODUCT_NAME: ThreeMFFinderSync
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
         ENABLE_APP_SANDBOX: YES
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: -Osize
     dependencies:
       - sdk: FinderSync.framework
       - sdk: AppKit.framework
@@ -136,7 +156,11 @@ targets:
     productType: com.apple.product-type.spotlight-importer
     sources:
       - Sources/MDImporter
-      - Sources/Shared
+      - path: Sources/Shared
+        excludes:
+          - "Scene/**"
+      - path: Sources/HostApp/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.andreymaltsev.3mf-quicklook.mdimporter

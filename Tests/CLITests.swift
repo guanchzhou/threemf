@@ -151,4 +151,52 @@ final class CLITests: XCTestCase {
         let pngData = try Data(contentsOf: outURL)
         XCTAssertNoThrow(try SafePNGValidator.validatePNGData(pngData))
     }
+
+    // MARK: - Position-independent parseCommand & --version
+
+    func testParseCommand_versionFlags() throws {
+        XCTAssertEqual(try CLI.parseCommand(arguments: ["threemf-cli", "--version"]), .version)
+        XCTAssertEqual(try CLI.parseCommand(arguments: ["threemf-cli", "-V"]), .version)
+        XCTAssertEqual(try CLI.parseCommand(arguments: ["threemf-cli", "--help"]), .help)
+    }
+
+    func testParseCommand_thumbnailFlagsBeforePositionals() throws {
+        let parsed = try CLI.parseCommand(arguments: [
+            "threemf-cli", "thumbnail", "--cache", "--size", "256", "--plate", "2", "in.3mf", "out.png",
+        ])
+        XCTAssertEqual(
+            parsed,
+            .thumbnail(
+                input: URL(fileURLWithPath: "in.3mf"),
+                output: URL(fileURLWithPath: "out.png"),
+                size: 256,
+                useCache: true,
+                plate: 2
+            )
+        )
+    }
+
+    func testParseCommand_unknownFlagThrowsUsageError() {
+        XCTAssertThrowsError(try CLI.parseCommand(arguments: [
+            "threemf-cli", "thumbnail", "in.3mf", "out.png", "--bogus",
+        ])) { error in
+            XCTAssertTrue((error as? CLIError)?.isUsageError ?? false)
+        }
+    }
+
+    func testThumbnail_outOfRangePlateThrowsUsageError() throws {
+        let gcodeURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cli-plate-\(UUID().uuidString)").appendingPathExtension("gcode")
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cli-plate-\(UUID().uuidString)").appendingPathExtension("png")
+        defer {
+            try? FileManager.default.removeItem(at: gcodeURL)
+            try? FileManager.default.removeItem(at: outURL)
+        }
+        try Data("G0 X0 Y0 Z0.2 F600\nG1 X10 Y10 E1\n".utf8).write(to: gcodeURL)
+
+        XCTAssertThrowsError(try CLI.thumbnail(input: gcodeURL, output: outURL, size: 64, plate: 3)) { error in
+            XCTAssertTrue((error as? CLIError)?.isUsageError ?? false)
+        }
+    }
 }

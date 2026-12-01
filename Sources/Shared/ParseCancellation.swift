@@ -21,8 +21,18 @@ public final class ParseCancellation: Sendable {
     /// A token that also reports cancelled once `timeout` seconds have elapsed, for callers
     /// such as the thumbnail extension that have no dismissal event to cancel on.
     public init(timeout: TimeInterval) {
-        let nanoseconds = UInt64(max(0, timeout) * 1_000_000_000)
-        deadlineUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds + nanoseconds
+        if timeout.isNaN || timeout <= 0 {
+            deadlineUptimeNanoseconds = 0
+        } else if timeout == .infinity {
+            deadlineUptimeNanoseconds = nil
+        } else {
+            // Clamp to ~100 years so Double -> UInt64 and uptime addition never trap.
+            let clampedSeconds = min(timeout, 3_153_600_000)
+            let nanoseconds = UInt64((clampedSeconds * 1_000_000_000).rounded(.down))
+            let now = DispatchTime.now().uptimeNanoseconds
+            let (deadline, overflow) = now.addingReportingOverflow(nanoseconds)
+            deadlineUptimeNanoseconds = overflow ? UInt64.max : deadline
+        }
     }
 
     public func cancel() {

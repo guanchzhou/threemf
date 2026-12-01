@@ -3,7 +3,10 @@ import SceneKit
 import simd
 
 public enum SceneBuilder {
-    public static func buildScene(from mesh: MeshData) -> SCNScene {
+    public static func buildScene(
+        from mesh: MeshData,
+        precomputedBounds: BoundingBox? = nil
+    ) -> SCNScene {
         let scene = SCNScene()
 
         // Geometry: build SCNGeometrySource directly from the simd_float3 buffer
@@ -14,10 +17,10 @@ public enum SceneBuilder {
             sources.append(makeFloatSource(normals, semantic: .normal))
         }
 
-        // Build elements: one per material when triangleMaterials is set, else a single element.
-        let elements = makeElements(mesh: mesh)
+        // Build elements + materials in a single coordinated pass with pre-sized index buffers.
+        let (elements, materials) = makeElementsAndMaterials(mesh: mesh)
         let geometry = SCNGeometry(sources: sources, elements: elements)
-        geometry.materials = makeMaterials(mesh: mesh, elementCount: elements.count)
+        geometry.materials = materials
 
         // Model node
         let modelNode = SCNNode(geometry: geometry)
@@ -28,30 +31,29 @@ public enum SceneBuilder {
 
         scene.rootNode.addChildNode(modelNode)
 
-        // Center and scale (after rotation)
-        let (minBound, maxBound) = modelNode.boundingBox
-        let center = SCNVector3(
-            (minBound.x + maxBound.x) / 2,
-            (minBound.y + maxBound.y) / 2,
-            (minBound.z + maxBound.z) / 2
+        // Center and scale using mesh-space bounds directly (avoids a second SceneKit
+        // full-buffer vertex scan via `modelNode.boundingBox`).
+        let bbox = precomputedBounds ?? mesh.boundingBox
+        let lo = bbox.min
+        let hi = bbox.max
+        let center = (lo + hi) * 0.5
+        modelNode.pivot = SCNMatrix4MakeTranslation(
+            CGFloat(center.x),
+            CGFloat(center.y),
+            CGFloat(center.z)
         )
-        modelNode.pivot = SCNMatrix4MakeTranslation(center.x, center.y, center.z)
 
-        let size = SCNVector3(
-            maxBound.x - minBound.x,
-            maxBound.y - minBound.y,
-            maxBound.z - minBound.z
-        )
-        let maxDim = max(size.x, size.y, size.z)
-        let normalizeScale: Float = maxDim > 0 ? 2.0 / Float(maxDim) : 1.0
+        let dims = hi - lo
+        let maxDim = max(dims.x, max(dims.y, dims.z))
+        let normalizeScale: Float = maxDim > 0 ? 2.0 / maxDim : 1.0
         modelNode.scale = SCNVector3(normalizeScale, normalizeScale, normalizeScale)
 
         // Camera — front-right, slightly above (classic 3/4 view). The distance is fitted
         // to the model's silhouette so it fills ~90% of the frame, rather than a fixed
         // position that over-margins non-cubic models (e.g. tall/flat parts).
-        // `modelNode.boundingBox` is in local (Z-up) space; after the -90° X rotation,
-        // local Z maps to world Y and local Y maps to world Z.
-        let halfExtents = simd_float3(Float(size.x), Float(size.z), Float(size.y)) * (0.5 * normalizeScale)
+        // `bbox` is in local (Z-up) space; after the -90° X rotation, local Z maps to
+        // world Y and local Y maps to world Z.
+        let halfExtents = simd_float3(dims.x, dims.z, dims.y) * (0.5 * normalizeScale)
         let cameraNode = SCNNode()
         cameraNode.name = "camera"
         cameraNode.camera = SCNCamera()
@@ -159,29 +161,39 @@ public enum SceneBuilder {
         )
     }
 
-    /// Returns one SCNGeometryElement per material when `triangleMaterials` is set,
-    /// else a single element covering all triangles.
-    private static func makeElements(mesh: MeshData) -> [SCNGeometryElement] {
+    /// Builds `(elements, materials)` in one pass with pre-counted index capacities.
+    private static func makeElementsAndMaterials(
+        mesh: MeshData
+    ) -> ([SCNGeometryElement], [SCNMaterial]) {
+        let defaultMaterial = makeDefaultMaterial()
         let triCount = mesh.indices.count / 3
         guard !mesh.triangleMaterials.isEmpty,
               mesh.triangleMaterials.count == triCount,
               !mesh.materials.isEmpty
         else {
-            return [SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)]
+            return (
+                [SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)],
+                [defaultMaterial]
+            )
         }
 
-        // Group triangles by material index. -1 (default) becomes its own group.
-        var groups: [Int: [UInt32]] = [:]
-        for t in 0 ..< triCount {
-            let m = mesh.triangleMaterials[t]
-            let i0 = mesh.indices[t * 3]
-            let i1 = mesh.indices[t * 3 + 1]
-            let i2 = mesh.indices[t * 3 + 2]
-            appendTriangle(&groups[m, default: []], i0, i1, i2)
+        // Pre-count triangles per material so each index array reserves exact capacity once.
+        var triCountsByMaterial: [Int: Int] = [:]
+        for m in mesh.triangleMaterials {
+            triCountsByMaterial[m, default: 0] += 1
+        }
+
+        // Fast path when every triangle shares a single material index.
+        if triCountsByMaterial.count == 1, let onlyKey = triCountsByMaterial.keys.first {
+            let material = makeMaterial(for: onlyKey, meshMaterials: mesh.materials, fallback: defaultMaterial)
+            return (
+                [SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)],
+                [material]
+            )
         }
 
         // Stable order: default group (-1) first, then materials in ascending order.
-        let orderedKeys = groups.keys.sorted { a, b in
+        let orderedKeys = triCountsByMaterial.keys.sorted { a, b in
             if a == -1 {
                 return true
             }
@@ -191,62 +203,65 @@ public enum SceneBuilder {
             return a < b
         }
 
-        return orderedKeys.compactMap { key in
-            guard let idx = groups[key], !idx.isEmpty else { return nil }
-            return SCNGeometryElement(indices: idx, primitiveType: .triangles)
-        }
-    }
-
-    @inline(__always)
-    private static func appendTriangle(_ indices: inout [UInt32], _ i0: UInt32, _ i1: UInt32, _ i2: UInt32) {
-        indices.append(i0)
-        indices.append(i1)
-        indices.append(i2)
-    }
-
-    /// Materials in the same order as elements emitted by `makeElements`.
-    private static func makeMaterials(mesh: MeshData, elementCount _: Int) -> [SCNMaterial] {
-        let defaultMaterial = makeDefaultMaterial()
-
-        guard !mesh.triangleMaterials.isEmpty, !mesh.materials.isEmpty else {
-            return [defaultMaterial]
+        var keyToSlot: [Int: Int] = [:]
+        keyToSlot.reserveCapacity(orderedKeys.count)
+        var buckets: [[UInt32]] = []
+        buckets.reserveCapacity(orderedKeys.count)
+        for (slot, key) in orderedKeys.enumerated() {
+            keyToSlot[key] = slot
+            var bucket: [UInt32] = []
+            bucket.reserveCapacity((triCountsByMaterial[key] ?? 0) * 3)
+            buckets.append(bucket)
         }
 
-        // Re-derive ordered keys in O(N + M log M) by deduplicating before sorting.
-        var unique = Set<Int>()
-        for m in mesh.triangleMaterials {
-            unique.insert(m)
+        for t in 0 ..< triCount {
+            guard let slot = keyToSlot[mesh.triangleMaterials[t]] else { continue }
+            buckets[slot].append(mesh.indices[t * 3])
+            buckets[slot].append(mesh.indices[t * 3 + 1])
+            buckets[slot].append(mesh.indices[t * 3 + 2])
         }
-        var orderedKeys: [Int] = []
-        orderedKeys.reserveCapacity(unique.count)
-        if unique.remove(-1) != nil {
-            orderedKeys.append(-1)
-        }
-        orderedKeys.append(contentsOf: unique.filter { $0 >= 0 }.sorted())
 
-        return orderedKeys.map { key in
-            if key == -1 {
-                return defaultMaterial
-            }
-            guard key < mesh.materials.count, let color = mesh.materials[key].color else {
-                return defaultMaterial
-            }
-            let mat = SCNMaterial()
-            mat.diffuse.contents = NSColor(
-                srgbRed: CGFloat(color.x),
-                green: CGFloat(color.y),
-                blue: CGFloat(color.z),
-                alpha: CGFloat(color.w)
+        var elements: [SCNGeometryElement] = []
+        elements.reserveCapacity(orderedKeys.count)
+        var materials: [SCNMaterial] = []
+        materials.reserveCapacity(orderedKeys.count)
+        for (slot, key) in orderedKeys.enumerated() where !buckets[slot].isEmpty {
+            elements.append(SCNGeometryElement(indices: buckets[slot], primitiveType: .triangles))
+            materials.append(makeMaterial(for: key, meshMaterials: mesh.materials, fallback: defaultMaterial))
+        }
+
+        if elements.isEmpty {
+            return (
+                [SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)],
+                [defaultMaterial]
             )
-            mat.specular.contents = NSColor(white: 0.3, alpha: 1.0)
-            mat.shininess = 0.3
-            mat.lightingModel = .phong
-            mat.isDoubleSided = true
-            return mat
         }
+        return (elements, materials)
     }
 
-    /// Builds an XYZ axis gizmo (3 colored cylinders + spheres at the origin).
+    private static func makeMaterial(
+        for key: Int,
+        meshMaterials: [BaseMaterial],
+        fallback: SCNMaterial
+    ) -> SCNMaterial {
+        guard key >= 0, key < meshMaterials.count, let color = meshMaterials[key].color else {
+            return fallback
+        }
+        let mat = SCNMaterial()
+        mat.diffuse.contents = NSColor(
+            srgbRed: CGFloat(color.x),
+            green: CGFloat(color.y),
+            blue: CGFloat(color.z),
+            alpha: CGFloat(color.w)
+        )
+        mat.specular.contents = NSColor(white: 0.3, alpha: 1.0)
+        mat.shininess = 0.3
+        mat.lightingModel = .phong
+        mat.isDoubleSided = true
+        return mat
+    }
+
+    /// Builds an XYZ axis gizmo (3 colored cylinders at the origin).
     /// Caller decides where to place it; the node is sized to ~0.4 units.
     public static func makeAxisGizmoNode() -> SCNNode {
         let root = SCNNode()
@@ -300,7 +315,9 @@ public enum SceneBuilder {
         root.name = "bedGrid"
         let step = (extent * 2) / Float(divisions)
         var verts: [simd_float3] = []
+        verts.reserveCapacity((divisions + 1) * 4)
         var idx: [UInt32] = []
+        idx.reserveCapacity((divisions + 1) * 4)
         for i in 0 ... divisions {
             let v = -extent + Float(i) * step
             // X-aligned line

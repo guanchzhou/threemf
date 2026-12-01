@@ -1,6 +1,6 @@
+import Dispatch
 import Foundation
 import os
-import SceneKit
 import simd
 import ZIPFoundation
 
@@ -55,6 +55,11 @@ public enum ThreeMFMeshParser {
     /// Initial buffer pre-allocation cap for `extractCapped` (4 MB) so crafted declared sizes
     /// cannot trigger huge upfront allocations before streaming begins.
     private static let maxInitialExtractCapacity = 4 * 1024 * 1024
+
+    /// Maximum raw XML bytes and entry count buffered per parallel component-scan batch so
+    /// multi-component archives (hundreds of MB total XML) keep peak live XML memory bounded.
+    private static let maxComponentBatchBytes = 48 * 1024 * 1024
+    private static let maxComponentBatchCount = 8
 
     /// Cap on mesh instances one parse expands build items into. Nested components multiply
     /// (A→1,000×B→1,000×C is a million instances), which the per-file caps cannot bound.
@@ -141,10 +146,18 @@ public enum ThreeMFMeshParser {
 
     /// Root model paths to try in order: the `_rels/.rels` 3D-model relationship target when
     /// present and safe, then the conventional locations.
-    private static func rootModelCandidates(_ archive: ThreeMFArchive) -> [String] {
+    private static func rootModelCandidates(
+        _ archive: ThreeMFArchive,
+        cancellation: ParseCancellation? = nil
+    ) -> [String] {
         var candidates: [String] = []
         if let entry = archive.entry(packageRelationshipsPath),
-           let data = try? extractCapped(archive, entry: entry, cap: maxPackageRelationshipsBytes),
+           let data = try? extractCapped(
+               archive,
+               entry: entry,
+               cap: maxPackageRelationshipsBytes,
+               cancellation: cancellation
+           ),
            let target = modelRelationshipTarget(inRelationships: data)
         {
             candidates.append(target)
@@ -159,14 +172,14 @@ public enum ThreeMFMeshParser {
     /// `.rels` document, or nil when there is none or the document declares a DTD.
     static func modelRelationshipTarget(inRelationships data: Data) -> String? {
         // NSXMLParser expands internal entities even with external entities off.
-        guard !containsDTDOrEntityDeclaration(data) else { return nil }
+        guard isSafeXMLForFoundationParser(data) else { return nil }
         let delegate = RelationshipsDelegate(type: modelRelationshipType)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = false
         parser.shouldResolveExternalEntities = false
         _ = parser.parse()
-        guard let target = delegate.target else { return nil }
+        guard !delegate.aborted, let target = delegate.target else { return nil }
         return sanitizeComponentPath(target.removingPercentEncoding ?? target)
     }
 
@@ -178,16 +191,35 @@ public enum ThreeMFMeshParser {
     /// distinguish "file is broken" from "file simply has no metadata."
     public static func parseMetadata(
         from fileURL: URL,
-        limits: ResourceLimits = .cli
+        limits: ResourceLimits = .cli,
+        cancellation: ParseCancellation? = nil
     ) throws -> ThreeMFMetadata? {
+        try cancellation?.check()
         let archive = try ThreeMFArchive(url: fileURL)
-        for path in rootModelCandidates(archive) {
-            guard let entry = archive.entry(path),
-                  let data = try? extractPrefix(archive, entry: entry, maxBytes: metadataPrefixBytes)
-            else {
+        for path in rootModelCandidates(archive, cancellation: cancellation) {
+            try cancellation?.check()
+            guard let entry = archive.entry(path) else { continue }
+            let data: Data
+            do {
+                data = try extractPrefix(
+                    archive,
+                    entry: entry,
+                    maxBytes: metadataPrefixBytes,
+                    cancellation: cancellation
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
                 continue
             }
-            let result = FastMeshScanner.scan(data, limits: limits, metadataOnly: true)
+            let result = FastMeshScanner.scan(
+                data,
+                limits: limits,
+                cancellation: cancellation,
+                metadataOnly: true,
+                decodesColors: false
+            )
+            try cancellation?.check()
             return result.metadata.isEmpty ? nil : result.metadata
         }
         return nil
@@ -196,10 +228,16 @@ public enum ThreeMFMeshParser {
     private struct PrefixComplete: Error {}
 
     /// Decompresses at most `maxBytes` of an entry, stopping the inflate stream early.
-    private static func extractPrefix(_ archive: ThreeMFArchive, entry: Entry, maxBytes: Int) throws -> Data {
+    private static func extractPrefix(
+        _ archive: ThreeMFArchive,
+        entry: Entry,
+        maxBytes: Int,
+        cancellation: ParseCancellation? = nil
+    ) throws -> Data {
         var data = Data()
         do {
             _ = try archive.archive.extract(entry, skipCRC32: true) { chunk in
+                try cancellation?.check()
                 data.append(chunk.prefix(maxBytes - data.count))
                 if data.count >= maxBytes {
                     throw PrefixComplete()
@@ -212,11 +250,13 @@ public enum ThreeMFMeshParser {
     /// Progress callback: receives a value from 0.0 to 1.0
     /// Phases: 0–0.4 = ZIP extraction, 0.4–0.8 = XML scanning, 0.8–1.0 = normal computation
     /// Pass `computesNormals: false` when only counts, bounds, and metadata are needed.
+    /// Pass `decodesColors: false` to skip per-triangle MMU paint decoding on non-rendering paths.
     public static func parseMesh(
         from fileURL: URL,
         limits: ResourceLimits = .cli,
         cancellation: ParseCancellation? = nil,
         computesNormals: Bool = true,
+        decodesColors: Bool = true,
         progress: ((Float) -> Void)? = nil
     ) throws -> MeshData {
         let archive: ThreeMFArchive
@@ -230,6 +270,7 @@ public enum ThreeMFMeshParser {
             limits: limits,
             cancellation: cancellation,
             computesNormals: computesNormals,
+            decodesColors: decodesColors,
             progress: progress
         )
     }
@@ -239,16 +280,18 @@ public enum ThreeMFMeshParser {
         limits: ResourceLimits = .cli,
         cancellation: ParseCancellation? = nil,
         computesNormals: Bool = true,
+        decodesColors: Bool = true,
         progress: ((Float) -> Void)? = nil
     ) throws -> MeshData {
         let extractionBudget = ExtractionBudget(limits.maxModelExtractBytes)
+        let singleEntryCap = min(limits.maxSingleModelExtractBytes, limits.maxModelExtractBytes)
         var modelData: Data?
-        for path in rootModelCandidates(archive) {
+        for path in rootModelCandidates(archive, cancellation: cancellation) {
             if let entry = archive.entry(path) {
                 let data = try extractCapped(
                     archive,
                     entry: entry,
-                    cap: limits.maxModelExtractBytes,
+                    cap: singleEntryCap,
                     budget: extractionBudget,
                     cancellation: cancellation
                 )
@@ -259,12 +302,17 @@ public enum ThreeMFMeshParser {
             }
         }
 
-        guard let xmlData = modelData else {
+        guard let rootXMLData = modelData else {
             throw ThreeMFMeshParserError.modelNotFound
         }
 
         // Fast-path: scan bytes directly for vertex/triangle data
-        let result = FastMeshScanner.scan(xmlData, limits: limits, cancellation: cancellation)
+        let result = FastMeshScanner.scan(
+            rootXMLData,
+            limits: limits,
+            cancellation: cancellation,
+            decodesColors: decodesColors
+        )
         try cancellation?.check()
         var remainingScanVertices = max(
             0,
@@ -280,7 +328,7 @@ public enum ThreeMFMeshParser {
         // on the root model file as a one-shot recovery.
         if result.objectMeshes.isEmpty, result.components.isEmpty, result.buildItems.isEmpty {
             if let fallback = try nsxmlFallback(
-                xmlData: xmlData,
+                xmlData: rootXMLData,
                 limits: limits,
                 cancellation: cancellation
             ) {
@@ -301,6 +349,8 @@ public enum ThreeMFMeshParser {
                 return mesh
             }
         }
+        // Release root XML buffer before streaming external component `.model` entries.
+        modelData = nil
 
         // Parse each external component file into its own mesh
         var objectMeshes = result.objectMeshes
@@ -332,7 +382,22 @@ public enum ThreeMFMeshParser {
 
         // External component meshes — only extract those actually needed. Each archive path
         // is extracted at most once; its lowest object id aliases later components into it.
-        var extractedPathFallbackKey: [String: String] = [:]
+        // Extract and scan in bounded raw-byte batches (~48 MB / up to 8 components per batch)
+        // so peak live XML memory stays small even on 300+ MB multi-plate archives while still
+        // scanning each batch in parallel across CPU cores.
+        struct PendingComponent {
+            let normalizedPath: String
+            let primaryObjectId: String
+            let entry: Entry
+        }
+        struct ExtractedComponent: Sendable {
+            let normalizedPath: String
+            let primaryObjectId: String
+            let data: Data
+        }
+
+        var pendingComponents: [PendingComponent] = []
+        var aliasTargetsByPath: [String: [String]] = [:]
         var attemptedPaths = Set<String>()
         for comp in result.components {
             try cancellation?.check()
@@ -347,89 +412,178 @@ public enum ThreeMFMeshParser {
                 continue
             }
             guard attemptedPaths.insert(normalized).inserted else {
-                if let fallbackKey = extractedPathFallbackKey[normalized],
-                   let fallbackMesh = objectMeshes[fallbackKey]
-                {
-                    objectMeshes[comp.objectId] = fallbackMesh
-                    if let paint = objectPaintStates[fallbackKey] {
-                        objectPaintStates[comp.objectId] = paint
-                    }
-                }
+                aliasTargetsByPath[normalized, default: []].append(comp.objectId)
                 continue
             }
-
             if let entry = archive.entry(normalized) {
-                let data: Data
-                do {
-                    data = try extractCapped(
-                        archive,
-                        entry: entry,
-                        cap: limits.maxModelExtractBytes,
-                        budget: extractionBudget,
-                        cancellation: cancellation
-                    ) { fraction in
-                        // 0–40%: ZIP extraction progress
-                        progress?(0.4 * fraction)
-                    }
-                } catch is CancellationError {
-                    // A cancelled extract must abort the whole parse, not skip one component
-                    // and keep extracting the rest.
-                    throw CancellationError()
-                } catch ThreeMFMeshParserError.sizeLimitExceeded {
-                    // The budget is shared across components; exhausting it must terminate
-                    // the parse rather than turning the limit into a best-effort skip.
-                    throw ThreeMFMeshParserError.sizeLimitExceeded
-                } catch {
-                    log
-                        .error(
-                            "Component extract failed for \(normalized, privacy: .public): \(error.localizedDescription)"
-                        )
-                    continue
+                pendingComponents.append(PendingComponent(
+                    normalizedPath: normalized,
+                    primaryObjectId: comp.objectId,
+                    entry: entry
+                ))
+            }
+        }
+
+        if !pendingComponents.isEmpty {
+            let totalComponents = pendingComponents.count
+            var nextIndex = 0
+            var processedComponents = 0
+
+            while nextIndex < totalComponents {
+                try cancellation?.check()
+                if remainingScanVertices == 0 || remainingScanTriangles == 0 {
+                    break
                 }
-                if !data.isEmpty {
-                    progress?(0.4)
+
+                var batch: [ExtractedComponent] = []
+                var batchBytes = 0
+                while nextIndex < totalComponents, batch.count < maxComponentBatchCount {
+                    let item = pendingComponents[nextIndex]
+                    if !batch.isEmpty,
+                       batchBytes + Int(min(item.entry.uncompressedSize, UInt64(Int.max / 2))) > maxComponentBatchBytes
+                    {
+                        break
+                    }
+                    nextIndex += 1
+
+                    let data: Data
+                    do {
+                        let baseDone = Float(processedComponents + batch.count) / Float(totalComponents)
+                        let stepShare = 1.0 / Float(totalComponents)
+                        data = try extractCapped(
+                            archive,
+                            entry: item.entry,
+                            cap: singleEntryCap,
+                            budget: extractionBudget,
+                            cancellation: cancellation
+                        ) { fraction in
+                            progress?(0.8 * (baseDone + 0.5 * stepShare * fraction))
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch ThreeMFMeshParserError.sizeLimitExceeded {
+                        throw ThreeMFMeshParserError.sizeLimitExceeded
+                    } catch {
+                        log.error(
+                            "Component extract failed for \(item.normalizedPath, privacy: .public): \(error.localizedDescription)"
+                        )
+                        continue
+                    }
+                    if !data.isEmpty {
+                        batchBytes += data.count
+                        batch.append(ExtractedComponent(
+                            normalizedPath: item.normalizedPath,
+                            primaryObjectId: item.primaryObjectId,
+                            data: data
+                        ))
+                    }
+                }
+
+                guard !batch.isEmpty else { continue }
+
+                let scannedResults: [FastMeshScanner.ScanResult]
+                if batch.count == 1 {
                     var componentLimits = limits
                     componentLimits.maxVertices = remainingScanVertices
                     componentLimits.maxTriangles = remainingScanTriangles
-                    let compResult = FastMeshScanner.scan(
-                        data,
+                    let baseDone = Float(processedComponents) / Float(totalComponents)
+                    let stepShare = 1.0 / Float(totalComponents)
+                    let single = FastMeshScanner.scan(
+                        batch[0].data,
                         limits: componentLimits,
-                        cancellation: cancellation
+                        cancellation: cancellation,
+                        decodesColors: decodesColors
                     ) { scanFraction in
-                        // 40–80%: scanning progress
-                        progress?(0.4 + 0.4 * scanFraction)
+                        progress?(0.8 * (baseDone + (0.5 + 0.5 * scanFraction) * stepShare))
                     }
                     try cancellation?.check()
-                    // Import all objects discovered in this external .model file so sibling
-                    // <component> references into the same file reuse them without re-extracting.
+                    scannedResults = [single]
+                } else {
+                    final class ParallelScanSlot: @unchecked Sendable {
+                        var result: FastMeshScanner.ScanResult?
+                    }
+                    let slots = (0 ..< batch.count).map { _ in ParallelScanSlot() }
+                    let batchSnapshot = batch
+                    var perWorkerLimits = limits
+                    perWorkerLimits.maxVertices = remainingScanVertices
+                    perWorkerLimits.maxTriangles = remainingScanTriangles
+                    let workerLimits = perWorkerLimits
+                    let completedInBatch = OSAllocatedUnfairLock(initialState: 0)
+                    let baseCompleted = processedComponents
+                    nonisolated(unsafe) let progressLocal = progress
+
+                    DispatchQueue.concurrentPerform(iterations: batchSnapshot.count) { idx in
+                        if cancellation?.isCancelled == true {
+                            return
+                        }
+                        slots[idx].result = FastMeshScanner.scan(
+                            batchSnapshot[idx].data,
+                            limits: workerLimits,
+                            cancellation: cancellation,
+                            decodesColors: decodesColors
+                        )
+                        if let progressLocal {
+                            let doneInBatch = completedInBatch.withLock { count -> Int in
+                                count += 1
+                                return count
+                            }
+                            let frac =
+                                (Float(baseCompleted) + 0.5 * Float(batchSnapshot.count) + 0.5 * Float(doneInBatch))
+                                    / Float(totalComponents)
+                            progressLocal(0.8 * frac)
+                        }
+                    }
+                    try cancellation?.check()
+                    scannedResults = slots.compactMap(\.result)
+                    guard scannedResults.count == batch.count else {
+                        throw CancellationError()
+                    }
+                }
+
+                // Merge in deterministic component order while enforcing aggregate scan budgets.
+                for (comp, compResult) in zip(batch, scannedResults) {
+                    try cancellation?.check()
                     for key in compResult.objectMeshes.keys.sorted() {
-                        guard let meshVal = compResult.objectMeshes[key] else { continue }
+                        guard var meshVal = compResult.objectMeshes[key] else { continue }
+                        if meshVal.vertices.count > remainingScanVertices {
+                            meshVal.vertices = Array(meshVal.vertices.prefix(remainingScanVertices))
+                        }
+                        let maxIndices = remainingScanTriangles * 3
+                        if meshVal.indices.count > maxIndices {
+                            meshVal.indices = Array(meshVal.indices.prefix(maxIndices))
+                            if meshVal.triangleMaterials.count > remainingScanTriangles {
+                                meshVal.triangleMaterials = Array(
+                                    meshVal.triangleMaterials.prefix(remainingScanTriangles)
+                                )
+                            }
+                        }
+                        guard !meshVal.vertices.isEmpty else { continue }
                         if objectMeshes[key] == nil {
                             objectMeshes[key] = meshVal
                         }
                         if let paint = compResult.objectPaintStates[key], objectPaintStates[key] == nil {
-                            objectPaintStates[key] = paint
+                            objectPaintStates[key] = Array(paint.prefix(meshVal.indices.count / 3))
                         }
                         remainingScanVertices = max(0, remainingScanVertices - meshVal.vertices.count)
-                        remainingScanTriangles = max(
-                            0,
-                            remainingScanTriangles - (meshVal.indices.count / 3)
-                        )
+                        remainingScanTriangles = max(0, remainingScanTriangles - (meshVal.indices.count / 3))
                     }
-                    // If the external file used a different internal <object id> than the
-                    // referencing component's objectId, alias it deterministically.
+
+                    // Alias when the external file used a different internal `<object id>` than
+                    // the referencing `<component objectid="...">` (plus any duplicate refs).
                     if let fallbackKey = compResult.objectMeshes.keys.min(),
-                       let fallbackMesh = compResult.objectMeshes[fallbackKey]
+                       let fallbackMesh = objectMeshes[fallbackKey]
                     {
-                        extractedPathFallbackKey[normalized] = fallbackKey
-                        if objectMeshes[comp.objectId] == nil {
-                            objectMeshes[comp.objectId] = fallbackMesh
-                            if let paint = compResult.objectPaintStates[fallbackKey] {
-                                objectPaintStates[comp.objectId] = paint
+                        let targets = [comp.primaryObjectId] + (aliasTargetsByPath[comp.normalizedPath] ?? [])
+                        for targetId in targets where objectMeshes[targetId] == nil {
+                            objectMeshes[targetId] = fallbackMesh
+                            if let paint = objectPaintStates[fallbackKey] {
+                                objectPaintStates[targetId] = paint
                             }
                         }
                     }
                 }
+
+                processedComponents += batch.count
             }
         }
 
@@ -437,7 +591,9 @@ public enum ThreeMFMeshParser {
         // config files. Tolerant: absent or malformed → empty config, no effect.
         let bambuConfig = BambuModelConfig.parse(
             modelSettings: readEntryIfPresent(archive, path: "Metadata/model_settings.config", limits: limits),
-            projectSettings: readEntryIfPresent(archive, path: "Metadata/project_settings.config", limits: limits)
+            projectSettings: decodesColors
+                ? readEntryIfPresent(archive, path: "Metadata/project_settings.config", limits: limits)
+                : nil
         )
         let bambuColor = bambuConfig.hasColorAssignment
         let bambuHasPlates = !bambuConfig.objectPlateIndex.isEmpty
@@ -668,6 +824,50 @@ public enum ThreeMFMeshParser {
         return mesh
     }
 
+    /// Verifies that `xmlData` uses a standard UTF-8/UTF-16/UTF-32 encoding (rejecting
+    /// exotic encodings such as EBCDIC, UTF-7, or ISO-2022 that `libxml2` could auto-detect
+    /// past our ASCII/UTF-16 byte scanner) AND contains no DTD or entity declarations.
+    static func isSafeXMLForFoundationParser(_ xmlData: Data) -> Bool {
+        hasStandardXMLEncodingPrefix(xmlData) && !containsDTDOrEntityDeclaration(xmlData)
+    }
+
+    /// Accepts UTF-8/UTF-16/UTF-32 BOMs or leading ASCII whitespace followed by `<`.
+    static func hasStandardXMLEncodingPrefix(_ xmlData: Data) -> Bool {
+        xmlData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count > 0 else {
+                return false
+            }
+            let count = raw.count
+            var offset = 0
+            if count >= 4,
+               (base[0] == 0x00 && base[1] == 0x00 && base[2] == 0xFE && base[3] == 0xFF)
+               || (base[0] == 0xFF && base[1] == 0xFE && base[2] == 0x00 && base[3] == 0x00)
+            {
+                return true // UTF-32 BOM
+            }
+            if count >= 3, base[0] == 0xEF, base[1] == 0xBB, base[2] == 0xBF {
+                offset = 3 // UTF-8 BOM
+            } else if count >= 2,
+                      (base[0] == 0xFE && base[1] == 0xFF)
+                      || (base[0] == 0xFF && base[1] == 0xFE)
+                      || (base[0] == 0x00 && base[1] == 0x3C)
+                      || (base[0] == 0x3C && base[1] == 0x00)
+            {
+                return true // UTF-16 BOM or UTF-16 '<'
+            }
+
+            while offset < count {
+                let b = base[offset]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    offset += 1
+                    continue
+                }
+                return b == 0x3C // Must begin with '<'
+            }
+            return false
+        }
+    }
+
     /// True when `xmlData` contains a `<!DOCTYPE` or `<!ENTITY` declaration (case-insensitive),
     /// across UTF-8, Latin-1, and UTF-16/UTF-32 (interleaved zero bytes).
     /// NSXMLParser expands *internal* entities even with `shouldResolveExternalEntities = false`,
@@ -727,8 +927,8 @@ public enum ThreeMFMeshParser {
     ) throws -> (vertices: [simd_float3], indices: [UInt32])? {
         try cancellation?.check()
         // Internal entity expansion is still on in NSXMLParser — skip the fallback entirely
-        // when a DTD or entity declaration is present rather than parsing a bomb.
-        if containsDTDOrEntityDeclaration(xmlData) {
+        // when a non-standard encoding, DTD, or entity declaration is present.
+        if !isSafeXMLForFoundationParser(xmlData) {
             return nil
         }
         let delegate = NSXMLFallbackDelegate(
@@ -744,7 +944,7 @@ public enum ThreeMFMeshParser {
         parser.shouldResolveExternalEntities = false
         let parsed = parser.parse()
         try cancellation?.check()
-        guard parsed else { return nil }
+        guard parsed, !delegate.aborted else { return nil }
         // Filter out-of-range indices so SceneKit never sees a bad triangle.
         let vCount = UInt32(delegate.vertices.count)
         var safeIndices: [UInt32] = []
@@ -857,6 +1057,7 @@ struct BuildItem {
 private final class NSXMLFallbackDelegate: NSObject, XMLParserDelegate {
     var vertices: [simd_float3] = []
     var indices: [UInt32] = []
+    private(set) var aborted = false
     private var inMesh = false
     private let maxVertices: Int
     private let maxTriangles: Int
@@ -920,14 +1121,45 @@ private final class NSXMLFallbackDelegate: NSObject, XMLParserDelegate {
             inMesh = false
         }
     }
+
+    func parser(
+        _ parser: XMLParser,
+        foundInternalEntityDeclarationWithName _: String,
+        value _: String?
+    ) {
+        aborted = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundExternalEntityDeclarationWithName _: String,
+        publicID _: String?,
+        systemID _: String?
+    ) {
+        aborted = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundElementDeclarationWithName _: String,
+        model _: String
+    ) {
+        aborted = true
+        parser.abortParsing()
+    }
 }
 
 // MARK: - Package relationships
 
 /// Finds the `Target` of the first `<Relationship>` with the given `Type` in an OPC `.rels` file.
 private final class RelationshipsDelegate: NSObject, XMLParserDelegate {
+    private static let maxElements = 4096
     private let type: String
     private(set) var target: String?
+    private(set) var aborted = false
+    private var elementCount = 0
 
     init(type: String) {
         self.type = type
@@ -940,9 +1172,34 @@ private final class RelationshipsDelegate: NSObject, XMLParserDelegate {
         qualifiedName _: String?,
         attributes attrs: [String: String] = [:]
     ) {
+        elementCount += 1
+        if elementCount > Self.maxElements {
+            aborted = true
+            parser.abortParsing()
+            return
+        }
         let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
         guard local == "Relationship", attrs["Type"] == type, let value = attrs["Target"] else { return }
         target = value
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundInternalEntityDeclarationWithName _: String,
+        value _: String?
+    ) {
+        aborted = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundExternalEntityDeclarationWithName _: String,
+        publicID _: String?,
+        systemID _: String?
+    ) {
+        aborted = true
         parser.abortParsing()
     }
 }
@@ -977,6 +1234,7 @@ enum FastMeshScanner {
         limits: ResourceLimits,
         cancellation: ParseCancellation? = nil,
         metadataOnly: Bool = false,
+        decodesColors: Bool = true,
         progress: ((Float) -> Void)? = nil
     ) -> ScanResult {
         data.withUnsafeBytes { rawBuffer -> ScanResult in
@@ -991,7 +1249,12 @@ enum FastMeshScanner {
                 )
             }
             let count = rawBuffer.count
-            var scanner = ByteScanner(base: base, count: count, limits: limits)
+            var scanner = ByteScanner(
+                base: base,
+                count: count,
+                limits: limits,
+                decodesColors: decodesColors
+            )
             return scanner.scan(cancellation: cancellation, metadataOnly: metadataOnly, progress: progress)
         }
     }
@@ -1001,6 +1264,7 @@ private struct ByteScanner {
     let base: UnsafePointer<UInt8>
     let count: Int
     let limits: ResourceLimits
+    let decodesColors: Bool
     var pos: Int = 0
     private var totalVertices = 0
     private var totalTriangles = 0
@@ -1034,10 +1298,16 @@ private struct ByteScanner {
     private var currentPaintStates: [Int] = []
     private var hasAnyPaint = false
 
-    init(base: UnsafePointer<UInt8>, count: Int, limits: ResourceLimits) {
+    init(
+        base: UnsafePointer<UInt8>,
+        count: Int,
+        limits: ResourceLimits,
+        decodesColors: Bool = true
+    ) {
         self.base = base
         self.count = count
         self.limits = limits
+        self.decodesColors = decodesColors
     }
 
     // ASCII constants
@@ -1087,44 +1357,41 @@ private struct ByteScanner {
             pos += 1 // skip '<'
             guard pos < count else { break }
 
-            // Skip closing tags quickly
+            // Handle closing tags (stripping any XML namespace prefix and matching case-insensitively)
             if base[pos] == ByteScanner.slash {
-                // Closing tag — check if it's </mesh>, </object>, or </basematerials>
                 pos += 1
-                let tagStart = pos
-                skipToTagEnd()
-                let tagLen = pos - tagStart
-                if tagLen >= 4, matchesAt(tagStart, "mesh") {
+                let closingTag = readTagName()
+                _ = skipToTagEnd()
+                switch closingTag {
+                case .mesh:
                     inMesh = false
-                } else if tagLen >= 6, matchesAt(tagStart, "object") {
-                    if let objId = currentObjectId, !currentVertices.isEmpty {
-                        let mats = hasAnyMaterial ? currentTriMaterials : []
-                        objectMeshes[objId] = (
-                            vertices: currentVertices,
-                            indices: currentIndices,
-                            triangleMaterials: mats
-                        )
-                        if hasAnyPaint {
-                            objectPaintStates[objId] = currentPaintStates
-                        }
-                    }
-                    currentObjectId = nil
-                    hasAnyMaterial = false
-                    currentTriMaterials = []
-                    hasAnyPaint = false
-                    currentPaintStates = []
-                } else if tagLen >= 13, matchesAt(tagStart, "basematerials") {
-                    if let gid = currentMatGroupId {
-                        materialGroups[gid] = currentMatGroupStart ..< materials.count
-                    }
-                    currentMatGroupId = nil
+                case .object:
+                    closeCurrentObject()
+                case .basematerials:
+                    closeCurrentMaterialGroup()
+                default:
+                    break
                 }
                 continue
             }
 
-            // Skip processing instructions and comments
-            if base[pos] == 0x3F || base[pos] == 0x21 { // ? or !
-                skipToTagEnd()
+            // Skip processing instructions (`<? ... ?>`), XML comments (`<!-- ... -->`),
+            // CDATA sections (`<![CDATA[ ... ]]>`), and other `<!...>` declarations safely.
+            if base[pos] == 0x3F { // '?'
+                pos += 1
+                skipUntilTwoByteDelimiter(0x3F, 0x3E) // '?>'
+                continue
+            }
+            if base[pos] == 0x21 { // '!'
+                if pos + 3 <= count, base[pos + 1] == 0x2D, base[pos + 2] == 0x2D { // '!--'
+                    pos += 3
+                    skipCommentEnd()
+                } else if matchesAt(pos, "![CDATA[") {
+                    pos += 8
+                    skipCDATAEnd()
+                } else {
+                    _ = skipToTagEnd()
+                }
                 continue
             }
 
@@ -1140,8 +1407,8 @@ private struct ByteScanner {
             case .triangle where inMesh:
                 parseTriangle()
             case .mesh:
-                inMesh = true
-                skipToTagEnd()
+                let selfClosed = skipToTagEnd()
+                inMesh = !selfClosed
             case .object:
                 parseObject()
             case .component:
@@ -1155,7 +1422,7 @@ private struct ByteScanner {
             case .metadata:
                 parseMetadataTag()
             default:
-                skipToTagEnd()
+                _ = skipToTagEnd()
             }
         }
 
@@ -1291,7 +1558,7 @@ private struct ByteScanner {
                 }
             }
         }
-        skipToTagEnd()
+        _ = skipToTagEnd()
 
         if gotX, gotY, gotZ, x.isFinite, y.isFinite, z.isFinite, totalVertices < limits.maxVertices {
             currentVertices.append(simd_float3(x, y, z))
@@ -1346,28 +1613,29 @@ private struct ByteScanner {
                     } else if a1 == 0x33 {
                         v3 = parseUInt32FromBytes(valStart, valEnd); gotV3 = true
                     }
-                } else if a0 == 0x70 || a0 == 0x50, a1 == 0x31 { // 'p1'
+                } else if decodesColors, a0 == 0x70 || a0 == 0x50, a1 == 0x31 { // 'p1'
                     p1Idx = Int(parseUInt32FromBytes(valStart, valEnd))
                 }
-            } else if attrLen == 3 {
+            } else if decodesColors, attrLen == 3 {
                 if base[attrStart] == 0x70 || base[attrStart] == 0x50,
                    base[attrStart + 1] == 0x69 || base[attrStart + 1] == 0x49,
                    base[attrStart + 2] == 0x64 || base[attrStart + 2] == 0x44
                 {
                     pid = stringFromBytes(valStart, valEnd)
                 }
-            } else if attrLen == 11, matchesCaseInsensitiveAt(attrStart, "paint_color") {
+            } else if decodesColors, attrLen == 11, matchesCaseInsensitiveAt(attrStart, "paint_color") {
                 // Bambu/Orca per-triangle MMU paint.
                 paintHex = stringFromBytes(valStart, valEnd)
             }
         }
-        skipToTagEnd()
+        _ = skipToTagEnd()
 
         if gotV1, gotV2, gotV3, totalTriangles < limits.maxTriangles {
             currentIndices.append(v1)
             currentIndices.append(v2)
             currentIndices.append(v3)
             totalTriangles += 1
+            guard decodesColors else { return }
             // Resolve material: pid identifies a basematerials group, p1 is the entry within it.
             // A triangle without its own pid/p1 inherits the object's default (pid/pindex),
             // per 3MF core spec — the common shape for single-color objects.
@@ -1396,6 +1664,35 @@ private struct ByteScanner {
         }
     }
 
+    private mutating func closeCurrentObject() {
+        if let objId = currentObjectId, !currentVertices.isEmpty {
+            let mats = hasAnyMaterial ? currentTriMaterials : []
+            objectMeshes[objId] = (
+                vertices: currentVertices,
+                indices: currentIndices,
+                triangleMaterials: mats
+            )
+            if hasAnyPaint {
+                objectPaintStates[objId] = currentPaintStates
+            }
+        }
+        currentObjectId = nil
+        currentObjectPid = nil
+        currentObjectPindex = nil
+        hasAnyMaterial = false
+        currentTriMaterials = []
+        hasAnyPaint = false
+        currentPaintStates = []
+        inMesh = false
+    }
+
+    private mutating func closeCurrentMaterialGroup() {
+        if let gid = currentMatGroupId {
+            materialGroups[gid] = currentMatGroupStart ..< materials.count
+        }
+        currentMatGroupId = nil
+    }
+
     private mutating func parseObject() {
         let attrs = readAttributes(["id", "pid", "pindex"])
         currentObjectId = attrs["id"]
@@ -1408,7 +1705,9 @@ private struct ByteScanner {
         hasAnyMaterial = false
         currentPaintStates = []
         hasAnyPaint = false
-        skipToTagEnd()
+        if skipToTagEnd() {
+            closeCurrentObject()
+        }
     }
 
     private mutating func parseBaseMaterialsOpen() {
@@ -1416,24 +1715,26 @@ private struct ByteScanner {
             currentMatGroupId = id
             currentMatGroupStart = materials.count
         }
-        skipToTagEnd()
+        if skipToTagEnd() {
+            closeCurrentMaterialGroup()
+        }
     }
 
     private mutating func parseBaseEntry() {
         guard materials.count < ThreeMFMeshParser.maxMaterials else {
-            skipToTagEnd()
+            _ = skipToTagEnd()
             return
         }
         let attrs = readAttributes(["name", "displaycolor"])
-        let name = attrs["name"] ?? ""
+        let name = XMLEntityDecoder.decode(attrs["name"] ?? "")
         let color = parseHexColor(attrs["displaycolor"])
         materials.append(BaseMaterial(name: name, color: color))
-        skipToTagEnd()
+        _ = skipToTagEnd()
     }
 
     private mutating func parseComponent() {
         guard components.count < ThreeMFMeshParser.maxComponents else {
-            skipToTagEnd()
+            _ = skipToTagEnd()
             return
         }
         let attrs = readAttributes(["objectid", "p:path", "path", "transform"])
@@ -1447,7 +1748,7 @@ private struct ByteScanner {
                 transform: parseTransformString(transformStr)
             ))
         }
-        skipToTagEnd()
+        _ = skipToTagEnd()
     }
 
     /// Parses `<metadata name="X">value</metadata>`. The value is the text content
@@ -1456,8 +1757,9 @@ private struct ByteScanner {
     /// else lands in `metadata.other` so slicer-specific extensions are preserved.
     private mutating func parseMetadataTag() {
         let attrs = readAttributes(["name"])
-        let rawName = attrs["name"] ?? ""
-        skipToTagEnd()
+        let rawName = XMLEntityDecoder.decode(attrs["name"] ?? "")
+        let selfClosed = skipToTagEnd()
+        guard !selfClosed else { return }
         // Capture text up to next '<' (start of close tag).
         let textStart = pos
         _ = skipTo(ByteScanner.lt)
@@ -1466,7 +1768,7 @@ private struct ByteScanner {
         let maxLen = ThreeMFMeshParser.maxMetadataStringLength
         let name = rawName.count > maxLen ? String(rawName.prefix(maxLen)) : rawName
         let cappedEnd = min(textEnd, textStart + maxLen * 4)
-        var value = stringFromBytes(textStart, cappedEnd)
+        var value = XMLEntityDecoder.decode(stringFromBytes(textStart, cappedEnd))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if value.count > maxLen {
             value = String(value.prefix(maxLen))
@@ -1487,7 +1789,7 @@ private struct ByteScanner {
 
     private mutating func parseItem() {
         guard buildItems.count < ThreeMFMeshParser.maxBuildItems else {
-            skipToTagEnd()
+            _ = skipToTagEnd()
             return
         }
         let attrs = readAttributes(["objectid", "transform"])
@@ -1498,7 +1800,7 @@ private struct ByteScanner {
                 transform: parseTransformString(transformStr)
             ))
         }
-        skipToTagEnd()
+        _ = skipToTagEnd()
     }
 
     // MARK: - Attribute reading (for non-hot-path elements)
@@ -1581,12 +1883,68 @@ private struct ByteScanner {
         return String(decoding: UnsafeBufferPointer(start: base + start, count: len), as: UTF8.self)
     }
 
+    /// Advances past the closing `>` of the current tag while ignoring `>` inside single-
+    /// or double-quoted attribute values. Returns `true` when the tag self-closed (`/>`).
+    @discardableResult
     @inline(__always)
-    private mutating func skipToTagEnd() {
-        _ = skipTo(ByteScanner.gt)
-        if pos < count {
+    private mutating func skipToTagEnd() -> Bool {
+        var inQuote: UInt8 = 0
+        var lastNonWhitespace: UInt8 = 0
+        while pos < count {
+            let b = base[pos]
+            pos += 1
+            if inQuote != 0 {
+                if b == inQuote {
+                    inQuote = 0
+                }
+                continue
+            }
+            if b == ByteScanner.quote || b == ByteScanner.sQuote {
+                inQuote = b
+                lastNonWhitespace = b
+                continue
+            }
+            if b == ByteScanner.gt {
+                return lastNonWhitespace == ByteScanner.slash
+            }
+            if b != ByteScanner.space, b != ByteScanner.tab, b != ByteScanner.cr, b != ByteScanner.lf {
+                lastNonWhitespace = b
+            }
+        }
+        return false
+    }
+
+    private mutating func skipCommentEnd() {
+        while pos + 2 < count {
+            if base[pos] == 0x2D, base[pos + 1] == 0x2D, base[pos + 2] == ByteScanner.gt {
+                pos += 3
+                return
+            }
             pos += 1
         }
+        pos = count
+    }
+
+    private mutating func skipCDATAEnd() {
+        while pos + 2 < count {
+            if base[pos] == 0x5D, base[pos + 1] == 0x5D, base[pos + 2] == ByteScanner.gt {
+                pos += 3
+                return
+            }
+            pos += 1
+        }
+        pos = count
+    }
+
+    private mutating func skipUntilTwoByteDelimiter(_ b0: UInt8, _ b1: UInt8) {
+        while pos + 1 < count {
+            if base[pos] == b0, base[pos + 1] == b1 {
+                pos += 2
+                return
+            }
+            pos += 1
+        }
+        pos = count
     }
 
     @inline(__always)
@@ -1618,69 +1976,7 @@ private struct ByteScanner {
 
     @inline(__always)
     private func parseFloatFromBytes(_ start: Int, _ end: Int) -> Float {
-        // Fast inline float parser — avoids String allocation and strtof overhead
-        let len = end - start
-        guard len > 0 else { return 0 }
-
-        var i = start
-        var negative = false
-        if base[i] == 0x2D { // '-'
-            negative = true
-            i += 1
-        } else if base[i] == 0x2B { // '+'
-            i += 1
-        }
-
-        var intPart: Double = 0
-        while i < end {
-            let c = base[i]
-            guard c >= 0x30, c <= 0x39 else { break }
-            intPart = intPart * 10 + Double(c - 0x30)
-            i += 1
-        }
-
-        var fracPart: Double = 0
-        if i < end, base[i] == 0x2E { // '.'
-            i += 1
-            var divisor: Double = 10
-            while i < end {
-                let c = base[i]
-                guard c >= 0x30, c <= 0x39 else { break }
-                fracPart += Double(c - 0x30) / divisor
-                divisor *= 10
-                i += 1
-            }
-        }
-
-        var result = intPart + fracPart
-
-        // Handle scientific notation (e.g., 1.5e-3)
-        if i < end, base[i] == 0x65 || base[i] == 0x45 { // 'e' or 'E'
-            i += 1
-            var expNeg = false
-            if i < end, base[i] == 0x2D {
-                expNeg = true
-                i += 1
-            } else if i < end, base[i] == 0x2B {
-                i += 1
-            }
-            var exp = 0
-            while i < end {
-                let c = base[i]
-                guard c >= 0x30, c <= 0x39 else { break }
-                if exp <= 400 {
-                    exp = exp * 10 + Int(c - 0x30)
-                }
-                i += 1
-            }
-            if expNeg {
-                result /= pow(10.0, Double(exp))
-            } else {
-                result *= pow(10.0, Double(exp))
-            }
-        }
-
-        return Float(negative ? -result : result)
+        FastFloatParser.parse(base: base, start: start, end: end)
     }
 
     @inline(__always)
@@ -1701,24 +1997,7 @@ private struct ByteScanner {
 
 /// Parse `displaycolor` form `#RRGGBB` or `#RRGGBBAA` into RGBA components.
 private func parseHexColor(_ s: String?) -> SIMD4<Float>? {
-    guard let s, s.hasPrefix("#") else { return nil }
-    let hex = s.dropFirst()
-    guard hex.count == 6 || hex.count == 8 else { return nil }
-    var value: UInt64 = 0
-    guard Scanner(string: String(hex)).scanHexInt64(&value) else { return nil }
-    let r, g, b, a: Float
-    if hex.count == 6 {
-        r = Float((value >> 16) & 0xFF) / 255
-        g = Float((value >> 8) & 0xFF) / 255
-        b = Float(value & 0xFF) / 255
-        a = 1
-    } else {
-        r = Float((value >> 24) & 0xFF) / 255
-        g = Float((value >> 16) & 0xFF) / 255
-        b = Float((value >> 8) & 0xFF) / 255
-        a = Float(value & 0xFF) / 255
-    }
-    return SIMD4<Float>(r, g, b, a)
+    HexColorParser.parse(s)
 }
 
 private func parseTransformString(_ str: String) -> [Float] {

@@ -41,8 +41,14 @@ public struct BambuPlateInfo: Sendable, Hashable {
 
         var weight: Double?
         if let used = object["filament_used_g"] as? [Double] {
-            weight = used.reduce(0, +)
-        } else if let total = object["weight"] as? Double {
+            let sum = used.reduce(0.0) { acc, item in
+                guard item.isFinite, item >= 0 else { return acc }
+                return acc + item
+            }
+            if sum.isFinite, sum >= 0 {
+                weight = sum
+            }
+        } else if let total = object["weight"] as? Double, total.isFinite, total >= 0 {
             weight = total
         }
 

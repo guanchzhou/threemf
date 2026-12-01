@@ -1,7 +1,6 @@
 import Dispatch
 import Foundation
 import os
-import SceneKit
 import simd
 
 /// One material from `<basematerials>` in the 3MF model.

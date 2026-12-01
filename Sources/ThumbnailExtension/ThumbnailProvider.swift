@@ -1,9 +1,8 @@
 import AppKit
-import ImageIO
+import Metal
 import os
 import QuickLookThumbnailing
 import SceneKit
-import UniformTypeIdentifiers
 
 private let log = Logger(subsystem: "com.andreymaltsev.3mf-quicklook", category: "thumbnail")
 
@@ -16,14 +15,19 @@ class ThumbnailProvider: QLThumbnailProvider {
     /// Finder never cancels a thumbnail request, so fallback parses stop on a deadline instead.
     private static let parseTimeout: TimeInterval = 5
 
+    /// Shared Metal device + bounded concurrency across fallback 3D SceneKit renders so a
+    /// Finder folder of uncached STL/G-code files cannot exhaust XPC Jetsam limits.
+    private static let sharedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+    private static let sceneRenderSemaphore = DispatchSemaphore(value: 2)
+
     override func provideThumbnail(
         for request: QLFileThumbnailRequest,
         _ handler: @escaping (QLThumbnailReply?, Error?) -> Void
     ) {
         let ext = request.fileURL.pathExtension.lowercased()
 
-        // Cache check — both .3mf and .stl write a PNG to the cache after rendering,
-        // so a hit here saves the entire parse+render path on the second preview.
+        // Cache check — .3mf, .stl, and .gcode write a PNG to the cache after rendering,
+        // so a hit here saves the entire parse+render path on subsequent icon requests.
         if let cached = ThumbnailCache.cachedThumbnail(for: request.fileURL),
            let image = decodedThumbnail(cached, request: request)
         {
@@ -70,13 +74,7 @@ class ThumbnailProvider: QLThumbnailProvider {
             let scene = ToolpathSceneBuilder.buildTopDownScene(from: toolpath)
             let maxSize = request.maximumSize
             let size = CGSize(width: min(maxSize.width, 512), height: min(maxSize.height, 512))
-
-            let renderer = SCNRenderer(device: nil, options: nil)
-            renderer.scene = scene
-            if let cam = scene.rootNode.childNode(withName: "camera", recursively: true) {
-                renderer.pointOfView = cam
-            }
-            let image = renderer.snapshot(atTime: 0, with: size, antialiasingMode: .multisampling2X)
+            let image = snapshotScene(scene, size: size)
 
             if let png = pngRepresentation(of: image) {
                 ThumbnailCache.store(png, for: request.fileURL)
@@ -106,12 +104,20 @@ class ThumbnailProvider: QLThumbnailProvider {
             return
         }
 
-        // Try embedded PNG first (fast).
-        if let imageData = try? ThreeMFExtractor.extractThumbnail(from: archive, cancellation: cancellation),
-           let image = decodedThumbnail(imageData, request: request)
+        let maxPx = maxPixelSize(for: request)
+        // Try embedded PNG first (fast; prefers `plate_1_small.png` for <=128px Finder icons).
+        if let imageData = try? ThreeMFExtractor.extractThumbnail(
+               from: archive,
+               cancellation: cancellation,
+               preferredMaxPixelSize: maxPx
+           ),
+           let image = SafePNGValidator.cgImage(fromPNG: imageData, maxPixelSize: maxPx)
         {
-            // Cache the raw PNG so subsequent previews skip the ZIP walk.
-            ThumbnailCache.store(imageData, for: request.fileURL)
+            // Cache full-size embedded PNGs unconditionally; skip caching `_small` icon variants
+            // under the shared key so a later 512px Cover Flow request still gets crisp pixels.
+            if maxPx > 128 {
+                ThumbnailCache.store(imageData, for: request.fileURL)
+            }
             renderImageThumbnail(image: image, request: request, handler: handler)
             return
         }
@@ -127,12 +133,15 @@ class ThumbnailProvider: QLThumbnailProvider {
         }
 
         do {
-            let mesh = try ThreeMFMeshParser.parseMesh(
+            let fullMesh = try ThreeMFMeshParser.parseMesh(
                 from: archive,
                 limits: .quickLook,
-                cancellation: cancellation
+                cancellation: cancellation,
+                computesNormals: false
             )
-            renderSceneThumbnail(mesh: mesh, request: request, handler: handler)
+            var displayMesh = fullMesh.plates.count > 1 ? fullMesh.submesh(plateIndex: 0) : fullMesh
+            try displayMesh.computeNormals(cancellation: cancellation)
+            renderSceneThumbnail(mesh: displayMesh, request: request, handler: handler)
         } catch {
             log.error("3MF thumbnail mesh parse failed: \(error.localizedDescription, privacy: .public)")
             handler(nil, error)
@@ -164,12 +173,15 @@ class ThumbnailProvider: QLThumbnailProvider {
         }
     }
 
+    private func maxPixelSize(for request: QLFileThumbnailRequest) -> Int {
+        let maxSize = request.maximumSize
+        return Int((max(maxSize.width, maxSize.height) * max(request.scale, 1)).rounded(.up))
+    }
+
     /// Decodes at most the requested size in pixels so an embedded PNG near the 16 MP cap
     /// is never fully decoded for a Finder icon.
     private func decodedThumbnail(_ data: Data, request: QLFileThumbnailRequest) -> CGImage? {
-        let maxSize = request.maximumSize
-        let maxPixelSize = Int((max(maxSize.width, maxSize.height) * max(request.scale, 1)).rounded(.up))
-        return SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: maxPixelSize)
+        SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: maxPixelSize(for: request))
     }
 
     private func renderImageThumbnail(
@@ -210,15 +222,8 @@ class ThumbnailProvider: QLThumbnailProvider {
         let scene = SceneBuilder.buildScene(from: mesh)
         let maxSize = request.maximumSize
         let size = CGSize(width: min(maxSize.width, 512), height: min(maxSize.height, 512))
+        let image = snapshotScene(scene, size: size)
 
-        let renderer = SCNRenderer(device: nil, options: nil)
-        renderer.scene = scene
-
-        let image = renderer.snapshot(atTime: 0, with: size, antialiasingMode: .multisampling2X)
-
-        // Cache the rendered PNG so subsequent previews skip the parse+render path.
-        // Use ImageIO directly (CGImage → CGImageDestination) instead of routing through
-        // TIFF + NSBitmapImageRep, which doubles the encode cost for no benefit.
         if let png = pngRepresentation(of: image) {
             ThumbnailCache.store(png, for: request.fileURL)
         }
@@ -230,6 +235,19 @@ class ThumbnailProvider: QLThumbnailProvider {
         handler(reply, nil)
     }
 
+    private func snapshotScene(_ scene: SCNScene, size: CGSize) -> NSImage {
+        Self.sceneRenderSemaphore.wait()
+        defer { Self.sceneRenderSemaphore.signal() }
+        return autoreleasepool {
+            let renderer = SCNRenderer(device: Self.sharedMetalDevice, options: nil)
+            renderer.scene = scene
+            if let cam = scene.rootNode.childNode(withName: "camera", recursively: true) {
+                renderer.pointOfView = cam
+            }
+            return renderer.snapshot(atTime: 0, with: size, antialiasingMode: .multisampling2X)
+        }
+    }
+
     private func fileSizeBytes(for url: URL) -> Int64? {
         guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
             return nil
@@ -237,21 +255,10 @@ class ThumbnailProvider: QLThumbnailProvider {
         return Int64(size)
     }
 
-    /// PNG-encode an `NSImage` via ImageIO (CGImage → CGImageDestination → Data).
-    /// Avoids the TIFF intermediate that `NSBitmapImageRep(data: image.tiffRepresentation)` creates.
     private func pngRepresentation(of image: NSImage) -> Data? {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return nil
         }
-        let buffer = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-            buffer,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else { return nil }
-        CGImageDestinationAddImage(dest, cg, nil)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return buffer as Data
+        return PNGDataEncoder.encode(cg)
     }
 }

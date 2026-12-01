@@ -81,10 +81,8 @@ public struct BambuModelConfig: Sendable, Hashable {
     public var objectMaterialIndex: [String: Int] {
         var map: [String: Int] = [:]
         for (oid, extruder) in objectExtruder {
-            let matIdx = extruder - 1
-            if matIdx >= 0, matIdx < filamentColours.count {
-                map[oid] = matIdx
-            }
+            guard extruder >= 1, extruder <= filamentColours.count else { continue }
+            map[oid] = extruder - 1
         }
         return map
     }
@@ -101,14 +99,14 @@ public struct BambuModelConfig: Sendable, Hashable {
     /// Parses `model_settings.config` (XML) into plates and object→extruder assignments.
     private static func parseModelSettings(_ data: Data?) -> ([ResolvedPlate], [String: Int]) {
         guard let data, !data.isEmpty,
-              !ThreeMFMeshParser.containsDTDOrEntityDeclaration(data)
+              ThreeMFMeshParser.isSafeXMLForFoundationParser(data)
         else { return ([], [:]) }
         let delegate = ModelSettingsDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = false
         parser.shouldResolveExternalEntities = false
-        guard parser.parse() else { return ([], [:]) }
+        guard parser.parse(), !delegate.aborted else { return ([], [:]) }
         // Plates sorted by id so display order is deterministic and matches plater_id.
         let plates = delegate.plates
             .map { ResolvedPlate(id: $0.id, name: $0.name, objectIds: $0.objectIds) }
@@ -193,34 +191,12 @@ public struct BambuModelConfig: Sendable, Hashable {
 
     @inline(__always)
     private static func hexNibble(_ byte: UInt8) -> Int? {
-        switch byte {
-        case 0x30 ... 0x39: Int(byte - 0x30)
-        case 0x41 ... 0x46: Int(byte - 0x41 + 10)
-        case 0x61 ... 0x66: Int(byte - 0x61 + 10)
-        default: nil
-        }
+        HexColorParser.hexNibble(byte)
     }
 
     /// Parses `#RRGGBB` / `#RRGGBBAA` into RGBA 0...1. Returns nil on malformed input.
     static func parseHexColor(_ s: String) -> SIMD4<Float>? {
-        guard s.hasPrefix("#") else { return nil }
-        let hex = s.dropFirst()
-        guard hex.count == 6 || hex.count == 8 else { return nil }
-        var value: UInt64 = 0
-        guard Scanner(string: String(hex)).scanHexInt64(&value) else { return nil }
-        let r, g, b, a: Float
-        if hex.count == 6 {
-            r = Float((value >> 16) & 0xFF) / 255
-            g = Float((value >> 8) & 0xFF) / 255
-            b = Float(value & 0xFF) / 255
-            a = 1
-        } else {
-            r = Float((value >> 24) & 0xFF) / 255
-            g = Float((value >> 16) & 0xFF) / 255
-            b = Float((value >> 8) & 0xFF) / 255
-            a = Float(value & 0xFF) / 255
-        }
-        return SIMD4<Float>(r, g, b, a)
+        HexColorParser.parse(s)
     }
 }
 
@@ -228,6 +204,9 @@ public struct BambuModelConfig: Sendable, Hashable {
 /// Uses the element stack so a `<metadata key="extruder">` is attributed to its immediate
 /// parent: an `<object>` (object-level color), not a nested `<part>` or `<model_instance>`.
 private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
+    private static let maxElements = 100_000
+    private static let maxDepth = 64
+
     struct PlateAcc {
         let id: Int
         var name: String = ""
@@ -236,18 +215,26 @@ private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
 
     private(set) var plates: [PlateAcc] = []
     private(set) var objectExtruder: [String: Int] = [:]
+    private(set) var aborted = false
 
+    private var elementCount = 0
     private var stack: [String] = []
     private var currentObjectId: String?
     private var currentPlate: PlateAcc?
 
     func parser(
-        _: XMLParser,
+        _ parser: XMLParser,
         didStartElement elementName: String,
         namespaceURI _: String?,
         qualifiedName _: String?,
         attributes attributeDict: [String: String]
     ) {
+        elementCount += 1
+        if elementCount > Self.maxElements || stack.count >= Self.maxDepth {
+            aborted = true
+            parser.abortParsing()
+            return
+        }
         let parent = stack.last
         switch elementName {
         case "object":
@@ -260,6 +247,34 @@ private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
             break
         }
         stack.append(elementName)
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundInternalEntityDeclarationWithName _: String,
+        value _: String?
+    ) {
+        aborted = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundExternalEntityDeclarationWithName _: String,
+        publicID _: String?,
+        systemID _: String?
+    ) {
+        aborted = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundElementDeclarationWithName _: String,
+        model _: String
+    ) {
+        aborted = true
+        parser.abortParsing()
     }
 
     private func handleMetadata(key: String?, value: String?, parent: String?) {

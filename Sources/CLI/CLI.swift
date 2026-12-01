@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import ImageIO
 import SceneKit
 import simd
 #if canImport(ThreeMFCore)
@@ -13,13 +12,14 @@ enum CLIError: Error, LocalizedError {
     case invalidSize(String)
     case invalidPlate(String)
     case invalidBatchAction(String)
+    case invalidArguments(String)
     case batchValidationFailed
     case thumbnailEncodingFailed
     case rendererCreationFailed
 
     var isUsageError: Bool {
         switch self {
-        case .invalidSize, .invalidPlate, .invalidBatchAction:
+        case .invalidSize, .invalidPlate, .invalidBatchAction, .invalidArguments:
             true
         case .unsupportedFormat, .fileNotFound, .batchValidationFailed,
              .thumbnailEncodingFailed, .rendererCreationFailed:
@@ -30,7 +30,6 @@ enum CLIError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .unsupportedFormat(ext):
-            // Empty ext prints as "." — name it so the message stays legible.
             "Unsupported file format: \(ext.isEmpty ? "(no extension)" : ".\(ext)") (expected .3mf, .stl, or .gcode)"
         case let .fileNotFound(path):
             "File not found: \(path)"
@@ -40,6 +39,8 @@ enum CLIError: Error, LocalizedError {
             "Invalid --plate value: \(detail)"
         case let .invalidBatchAction(action):
             "Unknown batch action: \(action) (expected 'info' or 'validate')"
+        case let .invalidArguments(detail):
+            detail
         case .batchValidationFailed:
             "One or more files failed validation"
         case .thumbnailEncodingFailed:
@@ -51,9 +52,20 @@ enum CLIError: Error, LocalizedError {
 }
 
 enum CLI {
+    static let version = "1.7.0"
+
+    enum ParsedCommand: Equatable {
+        case help
+        case version
+        case info(URL)
+        case validate(URL)
+        case thumbnail(input: URL, output: URL, size: Int, useCache: Bool, plate: Int?)
+        case batch(action: String, files: [URL])
+    }
+
     static func printUsage() {
         let usage = """
-        threemf-cli — headless thumbnail/info for .3mf, .stl, and .gcode files
+        threemf-cli \(version) — headless thumbnail/info for .3mf, .stl, and .gcode files
 
         Usage:
           threemf-cli info <file>
@@ -61,6 +73,7 @@ enum CLI {
           threemf-cli thumbnail <input> <output.png> [--size N] [--cache] [--plate N]
           threemf-cli batch info <files...>
           threemf-cli batch validate <files...>
+          threemf-cli --version
 
         Commands:
           info        Print JSON with format, triangle count, vertex count,
@@ -76,17 +89,149 @@ enum CLI {
           --plate N   For 'thumbnail': render only plate N (1-based) of a multi-plate 3MF.
           --cache     For 'thumbnail': read/write the shared ThumbnailCache so
                       repeated invocations reuse a previously rendered PNG.
+          --version   Print version and exit.
 
         Exit codes: 0 success · 1 runtime error (missing/corrupt/unsupported file) · 2 usage.
         """
         FileHandle.standardError.write(Data("\(usage)\n".utf8))
     }
 
+    static func printVersion() {
+        FileHandle.standardOutput.write(Data("threemf-cli \(version)\n".utf8))
+    }
+
+    /// Position-independent CLI argument parser. Rejects unknown `--flags` instead of
+    /// misinterpreting them as input/output filenames.
+    static func parseCommand(arguments: [String]) throws -> ParsedCommand {
+        let args = Array(arguments.dropFirst())
+        guard let subcommand = args.first else {
+            throw CLIError.invalidArguments("Missing command (run 'threemf-cli --help' for usage)")
+        }
+
+        switch subcommand {
+        case "-h", "--help", "help":
+            return .help
+
+        case "-V", "--version", "version":
+            return .version
+
+        case "info", "validate":
+            var positionals: [String] = []
+            var endOfOptions = false
+            for token in args.dropFirst() {
+                if !endOfOptions, token == "--" {
+                    endOfOptions = true
+                    continue
+                }
+                if !endOfOptions, token == "-h" || token == "--help" {
+                    return .help
+                }
+                if !endOfOptions, token.hasPrefix("-") {
+                    throw CLIError.invalidArguments("Unknown option for '\(subcommand)': \(token)")
+                }
+                positionals.append(token)
+            }
+            guard positionals.count == 1 else {
+                throw CLIError.invalidArguments(
+                    "Expected exactly 1 <file> argument for '\(subcommand)', got \(positionals.count)"
+                )
+            }
+            let url = URL(fileURLWithPath: positionals[0])
+            return subcommand == "info" ? .info(url) : .validate(url)
+
+        case "thumbnail":
+            var positionals: [String] = []
+            var size = 512
+            var plate: Int?
+            var useCache = false
+            var endOfOptions = false
+            let rest = Array(args.dropFirst())
+            var i = 0
+            while i < rest.count {
+                let token = rest[i]
+                if !endOfOptions, token == "--" {
+                    endOfOptions = true
+                    i += 1
+                    continue
+                }
+                if !endOfOptions, token == "-h" || token == "--help" {
+                    return .help
+                }
+                if !endOfOptions, token == "--cache" {
+                    useCache = true
+                    i += 1
+                    continue
+                }
+                if !endOfOptions, token == "--size" {
+                    guard i + 1 < rest.count else {
+                        throw CLIError.invalidSize("(missing value)")
+                    }
+                    size = try parseSizeValue(rest[i + 1])
+                    i += 2
+                    continue
+                }
+                if !endOfOptions, token == "--plate" {
+                    guard i + 1 < rest.count else {
+                        throw CLIError.invalidPlate("(missing value)")
+                    }
+                    plate = try parsePlateValue(rest[i + 1])
+                    i += 2
+                    continue
+                }
+                if !endOfOptions, token.hasPrefix("-") {
+                    throw CLIError.invalidArguments("Unknown option for 'thumbnail': \(token)")
+                }
+                positionals.append(token)
+                i += 1
+            }
+            guard positionals.count == 2 else {
+                throw CLIError.invalidArguments(
+                    "Expected <input> and <output.png> for 'thumbnail', got \(positionals.count) positional argument(s)"
+                )
+            }
+            return .thumbnail(
+                input: URL(fileURLWithPath: positionals[0]),
+                output: URL(fileURLWithPath: positionals[1]),
+                size: size,
+                useCache: useCache,
+                plate: plate
+            )
+
+        case "batch":
+            let rest = Array(args.dropFirst())
+            if rest.first == "-h" || rest.first == "--help" {
+                return .help
+            }
+            guard let action = rest.first else {
+                throw CLIError.invalidArguments("Missing batch action (expected 'info' or 'validate')")
+            }
+            guard action == "info" || action == "validate" else {
+                throw CLIError.invalidBatchAction(action)
+            }
+            var files: [URL] = []
+            var endOfOptions = false
+            for token in rest.dropFirst() {
+                if !endOfOptions, token == "--" {
+                    endOfOptions = true
+                    continue
+                }
+                if !endOfOptions, token.hasPrefix("-") {
+                    throw CLIError.invalidArguments("Unknown option for 'batch': \(token)")
+                }
+                files.append(URL(fileURLWithPath: token))
+            }
+            guard !files.isEmpty else {
+                throw CLIError.invalidArguments("Expected one or more <files...> for 'batch \(action)'")
+            }
+            return .batch(action: action, files: files)
+
+        default:
+            throw CLIError.invalidArguments("Unknown command: \(subcommand) (run 'threemf-cli --help' for usage)")
+        }
+    }
+
     /// Runs `info` or `validate` across many files concurrently. Output is JSONL for info
     /// and PASS/FAIL lines for validate, emitted in deterministic input order.
-    /// Exits non-zero if any file fails to parse.
-    /// In-flight work is capped at `max(1, activeProcessorCount)` so a huge batch cannot
-    /// spawn one task per file immediately.
     static func batch(action: String, files: [URL]) async throws {
         guard action == "info" || action == "validate" else {
             throw CLIError.invalidBatchAction(action)
@@ -155,8 +300,6 @@ enum CLI {
         }
     }
 
-    /// Encodes a batch-info failure as a single JSON object (`file` + `error`, sorted keys).
-    /// Used instead of string interpolation so quotes in filenames stay valid JSONL.
     static func encodeInfoErrorLine(fileName: String, message: String) -> String {
         struct ErrorPayload: Encodable {
             let file: String
@@ -177,8 +320,10 @@ enum CLI {
             try ensureExists(file)
             let format = try resolveFormat(file)
             switch format {
-            case .gcode: _ = try GCodeParser.parse(from: file)
-            case .threemf, .stl: _ = try loadMesh(from: file, format: format, computesNormals: false)
+            case .gcode:
+                _ = try GCodeParser.parse(from: file, outputSegmentBudget: 0, computesStatistics: false)
+            case .threemf, .stl:
+                _ = try loadMesh(from: file, format: format, computesNormals: false, decodesColors: false)
             }
             return ("PASS \(file.lastPathComponent)", false)
         } catch {
@@ -186,8 +331,6 @@ enum CLI {
         }
     }
 
-    /// Parses the file and prints PASS/FAIL. Used in CI pipelines to confirm files
-    /// are well-formed before farming them out to slicers.
     static func validate(file: URL) throws {
         try ensureExists(file)
         let format = try resolveFormat(file)
@@ -195,15 +338,15 @@ enum CLI {
             let payload: String
             switch format {
             case .gcode:
-                let toolpath = try GCodeParser.parse(from: file)
+                let toolpath = try GCodeParser.parse(from: file, outputSegmentBudget: 0, computesStatistics: false)
                 payload = """
                 PASS \(file.lastPathComponent)
                   format: \(format.rawValue)
                   layers: \(toolpath.layerCount)
-                  segments: \(toolpath.segments.count)
+                  segments: \(toolpath.totalSegmentCount)
                 """
             case .threemf, .stl:
-                let mesh = try loadMesh(from: file, format: format, computesNormals: false)
+                let mesh = try loadMesh(from: file, format: format, computesNormals: false, decodesColors: false)
                 payload = """
                 PASS \(file.lastPathComponent)
                   format: \(format.rawValue)
@@ -220,13 +363,7 @@ enum CLI {
         }
     }
 
-    /// Resolves the `--size N` flag. Absent → default 512. Present but non-numeric,
-    /// non-positive, or above `maxThumbnailSize` → throws, so a typo like `--size 0` or
-    /// `--size huge` fails loudly instead of silently rendering the default (or a 0×0 image).
-    static func resolveSize(from args: [String]) throws -> Int {
-        guard let idx = args.firstIndex(of: "--size") else { return 512 }
-        guard idx + 1 < args.count else { throw CLIError.invalidSize("(missing value)") }
-        let raw = args[idx + 1]
+    private static func parseSizeValue(_ raw: String) throws -> Int {
         guard let n = Int(raw) else {
             throw CLIError.invalidSize("\(raw) (expected an integer 1...\(maxThumbnailSize))")
         }
@@ -236,19 +373,25 @@ enum CLI {
         return n
     }
 
-    /// Resolves the optional `--plate N` (1-based) flag from argv.
-    /// Absent → `nil`. Present with missing, non-numeric, or `< 1` value → throws `CLIError.invalidPlate`.
-    static func resolvePlate(from args: [String]) throws -> Int? {
-        guard let idx = args.firstIndex(of: "--plate") else { return nil }
-        guard idx + 1 < args.count else { throw CLIError.invalidPlate("(missing value)") }
-        let raw = args[idx + 1]
+    private static func parsePlateValue(_ raw: String) throws -> Int {
         guard let n = Int(raw), n >= 1 else {
             throw CLIError.invalidPlate("\(raw) (expected an integer >= 1)")
         }
         return n
     }
 
-    /// Parses optional `--plate N` (1-based) flag from argv. Returns nil if absent or invalid.
+    static func resolveSize(from args: [String]) throws -> Int {
+        guard let idx = args.firstIndex(of: "--size") else { return 512 }
+        guard idx + 1 < args.count else { throw CLIError.invalidSize("(missing value)") }
+        return try parseSizeValue(args[idx + 1])
+    }
+
+    static func resolvePlate(from args: [String]) throws -> Int? {
+        guard let idx = args.firstIndex(of: "--plate") else { return nil }
+        guard idx + 1 < args.count else { throw CLIError.invalidPlate("(missing value)") }
+        return try parsePlateValue(args[idx + 1])
+    }
+
     static func parsePlate(from args: [String]) -> Int? {
         try? resolvePlate(from: args)
     }
@@ -269,13 +412,13 @@ enum CLI {
     fileprivate static func buildInfoPayload(file: URL, format: FileFormat) throws -> InfoPayload {
         switch format {
         case .gcode:
-            let toolpath = try GCodeParser.parse(from: file)
+            let toolpath = try GCodeParser.parse(from: file, outputSegmentBudget: 0, computesStatistics: true)
             let bbox = toolpath.boundingBox
             return InfoPayload(
                 format: format.rawValue,
                 triangleCount: nil,
                 vertexCount: nil,
-                segmentCount: toolpath.segments.count,
+                segmentCount: toolpath.totalSegmentCount,
                 layerCount: toolpath.layerCount,
                 totalExtrudedMM: toolpath.totalExtrudedMM,
                 totalTravelMM: toolpath.totalTravelMM,
@@ -326,9 +469,11 @@ enum CLI {
     static func thumbnail(input: URL, output: URL, size: Int, useCache: Bool = false, plate: Int? = nil) throws {
         try ensureExists(input)
 
-        // Include size and plate in the cache key so different sizes/plates don't alias.
         let cacheExtraKey = "size=\(size):plate=\(plate ?? 0)"
-        if useCache, let cached = ThumbnailCache.cachedThumbnail(for: input, extraKey: cacheExtraKey) {
+        if useCache,
+           let cached = ThumbnailCache.cachedThumbnail(for: input, extraKey: cacheExtraKey),
+           (try? SafePNGValidator.validatePNGData(cached)) != nil
+        {
             try cached.write(to: output, options: .atomic)
             return
         }
@@ -337,6 +482,9 @@ enum CLI {
         let scene: SCNScene
         switch format {
         case .gcode:
+            if let plate, plate != 1 {
+                throw CLIError.invalidPlate("\(plate) (--plate is only supported for multi-plate .3mf files)")
+            }
             let toolpath = try GCodeParser.parse(
                 from: input,
                 outputSegmentBudget: GCodeParser.thumbnailSegmentBudget,
@@ -344,18 +492,26 @@ enum CLI {
             )
             scene = ToolpathSceneBuilder.buildTopDownScene(from: toolpath)
         case .threemf, .stl:
-            var mesh = try loadMesh(from: input, format: format)
-            // `--plate N` (1-based) renders only that plate of a multi-plate Bambu/Orca 3MF.
-            if let plate, !mesh.plates.isEmpty {
-                let idx = max(0, min(plate - 1, mesh.plates.count - 1))
-                mesh = mesh.submesh(plateIndex: idx)
+            var mesh = try loadMesh(
+                from: input,
+                format: format,
+                computesNormals: plate == nil
+            )
+            if let plate {
+                let plateCount = max(1, mesh.plates.count)
+                guard plate >= 1, plate <= plateCount else {
+                    throw CLIError.invalidPlate("\(plate) (file has \(plateCount) plate(s))")
+                }
+                if !mesh.plates.isEmpty {
+                    mesh = mesh.submesh(plateIndex: plate - 1)
+                }
+                try mesh.computeNormals()
             }
             scene = SceneBuilder.buildScene(from: mesh)
         }
 
         let renderer = SCNRenderer(device: nil, options: nil)
         renderer.scene = scene
-        // Pick the camera node SceneBuilder/ToolpathSceneBuilder added so framing is correct.
         if let cam = scene.rootNode.childNode(withName: "camera", recursively: true) {
             renderer.pointOfView = cam
         }
@@ -363,7 +519,9 @@ enum CLI {
         let pixelSize = CGSize(width: size, height: size)
         let image = renderer.snapshot(atTime: 0, with: pixelSize, antialiasingMode: .multisampling2X)
 
-        guard let png = encodePNG(image) else {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let png = PNGDataEncoder.encode(cg)
+        else {
             throw CLIError.thumbnailEncodingFailed
         }
 
@@ -371,24 +529,6 @@ enum CLI {
         if useCache {
             ThumbnailCache.store(png, for: input, extraKey: cacheExtraKey)
         }
-    }
-
-    private static func encodePNG(_ image: NSImage) -> Data? {
-        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            let buffer = NSMutableData()
-            if let dest = CGImageDestinationCreateWithData(buffer, "public.png" as CFString, 1, nil) {
-                CGImageDestinationAddImage(dest, cg, nil)
-                if CGImageDestinationFinalize(dest) {
-                    return buffer as Data
-                }
-            }
-        }
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff)
-        else {
-            return nil
-        }
-        return rep.representation(using: .png, properties: [:])
     }
 
     // MARK: - Helpers
@@ -399,14 +539,8 @@ enum CLI {
         case gcode
     }
 
-    /// Largest thumbnail edge we'll render. Above this the snapshot allocation is huge
-    /// (size² × 4 bytes × MSAA) for no practical gain; reject with a clear message instead.
     static let maxThumbnailSize = 4096
 
-    /// Resolves the file format from its extension, throwing a clear error for anything we
-    /// don't handle. Extensionless files default to `.3mf` (archives are sometimes exported
-    /// without a suffix); any *other* unknown extension is rejected explicitly, so the user
-    /// sees "unsupported format" rather than a misleading downstream 3MF/ZIP parse error.
     static func resolveFormat(_ url: URL) throws -> FileFormat {
         switch url.pathExtension.lowercased() {
         case "stl": .stl
@@ -419,16 +553,19 @@ enum CLI {
     static func loadMesh(
         from url: URL,
         format: FileFormat,
-        computesNormals: Bool = true
+        computesNormals: Bool = true,
+        decodesColors: Bool = true
     ) throws -> MeshData {
         switch format {
         case .threemf:
-            try ThreeMFMeshParser.parseMesh(from: url, computesNormals: computesNormals)
+            try ThreeMFMeshParser.parseMesh(
+                from: url,
+                computesNormals: computesNormals,
+                decodesColors: decodesColors
+            )
         case .stl:
             try STLParser.parseMesh(from: url, computesNormals: computesNormals)
         case .gcode:
-            // G-code is line-segment-oriented, not triangle-oriented. Callers should
-            // route to `GCodeParser.parse(from:)` directly when format is .gcode.
             throw CLIError.unsupportedFormat("G-code files are not mesh-based; use the gcode info path")
         }
     }

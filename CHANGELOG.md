@@ -4,6 +4,30 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-11-30
+
+### Added
+- **Expanded slicer UTI coverage**: Quick Look preview, Finder thumbnails, Spotlight importer, and the host app now declare `public.3mf`, `com.prusaslicer.3mf`, `com.orcaslicer.3mf`, `public.gcode`, `com.ultimaker.cura.gcode`, and `org.reprap.gcode` alongside `org.3mfconsortium.3mf`, `com.bambulab.3mf`, and `public.standard-tesselated-geometry-format`.
+- **Quick Look navigation and inspection controls**: trackpad pinch-to-zoom (`magnify`), orthographic/perspective toggle (`o`), camera reset (`r` / `0`), single-layer vs cumulative G-code scrubbing (`l`), `Return`/`Enter` to load the interactive 3D mesh from a 2D plate thumbnail, distance- and FOV-scaled right-drag panning, preserved grid/axes toggles (`g` / `a`) across plate switches, and Bambu plate metadata HUD on 2D plate previews.
+- **Interactive host app viewer**: opening or dragging `.3mf`, `.stl`, or `.gcode` files onto `threemf.app` renders an interactive 3D or toolpath preview directly in the app window, plus a shortcut button to open macOS Extensions Settings.
+- **Broader Finder Sync slicer menu**: dynamically discovers Bambu Studio, OrcaSlicer, PrusaSlicer, SuperSlicer, UltiMaker Cura, and Creality Print via LaunchServices bundle IDs with `/Applications` and `~/Applications` fallbacks.
+- **CLI `--version` and position-independent flags**: `threemf-cli` supports `--version` (`-V`), accepts option flags before or after positional arguments, and strictly rejects out-of-range `--plate` indices instead of silently rendering all plates.
+
+### Security
+- **XML parser encoding, DTD/entity, and recursion guards**: `ThreeMFMeshParser` and `BambuModelConfig` verify standard UTF-8/UTF-16 BOM or ASCII `<` prefixes (blocking EBCDIC and UTF-7 DTD bypasses) before invoking `Foundation.XMLParser`, enforce element count (`100,000`) and nesting depth (`64`) caps in `ModelSettingsDelegate`, and register `foundInternalEntityDeclaration` / `foundExternalEntityDeclaration` abort handlers across all XML delegates.
+- **Arithmetic saturation and validation**: fixed a signed integer underflow trap when `extruder` equals `Int.min` in `BambuModelConfig`; clamped extreme/negative timeouts and used overflow-safe deadline math in `ParseCancellation`; rejected negative or non-finite filament weights in `BambuPlateInfo` and sticky feedrates in `GCodeParser`; accumulated G-code travel/extrusion distances in `Double`; and validated cached thumbnail PNGs through `SafePNGValidator`.
+- **Archive, file-reader, and Spotlight bounds**: `ThreeMFArchive` indexes regular `.file` entries only (skipping directory and symlink entries), `BoundedFileReader` polls `ParseCancellation` every 1 MB during reads, `SpotlightMetadataExtractor` enforces a 5-second parse deadline per file, and all app extensions bundle `PrivacyInfo.xcprivacy`.
+- **Supply-chain pinning and headless verification**: pinned `ZIPFoundation` to exact version `0.9.20` with `-onlyUsePackageVersionsFromResolvedFile` across CI and release builds, added SBOM-vs-`Package.resolved` verification and headless `ThreeMFMDImporter` linkage checks (`otool -L` / `nm -gU`) in CI, and made `dependency-review` blocking on pull requests.
+
+### Performance
+- **Headless Spotlight indexing & zero-segment G-code streaming**: moved `SceneBuilder` and `ToolpathSceneBuilder` to `Sources/Shared/Scene/` and excluded them from `ThreeMFMDImporter` so `mdworker` never links `SceneKit` or `AppKit`; `GCodeParser` supports `outputSegmentBudget: 0` (`totalSegmentCount` + `precomputedBoundingBox`) so Spotlight G-code indexing and `threemf-cli validate` retain zero segments in memory; and Spotlight/CLI metadata paths pass `decodesColors: false` on 3MF parses.
+- **Faster 3D preview startup, large multi-plate `.3mf` streaming, & thumbnail rendering**: multi-component `.3mf` archives now stream and scan component `.model` entries in bounded 48 MB parallel batches under a 512 MB aggregate XML budget (`128 MB` single-entry cap), so large multi-plate Bambu/MakerWorld projects (~180+ MB uncompressed XML) load cleanly in Quick Look without retaining all raw XML in memory; Quick Look computes normals lazily per active plate instead of across all plates at once and builds `SCNScene` + `HUDStats` off the main thread; `SceneBuilder` builds geometry elements and materials in a single pass using SIMD bounds; `ThreeMFExtractor` supports `Auxiliaries/.thumbnails/` and prefers `plate_1_small.png` for small icon requests (`<= 128 px`); and `ThumbnailProvider` shares a single `MTLDevice` behind a 2-slot render semaphore.
+- **Smaller universal binaries**: enabled `DEAD_CODE_STRIPPING`, `STRIP_INSTALLED_PRODUCT`, `STRIP_SWIFT_SYMBOLS`, `LLVM_LTO = YES_THIN`, and `-Osize` on UI-only targets, and consolidated duplicated float, hex-color, XML-entity, and ImageIO PNG helpers into `ParsingHelpers.swift`.
+
+### Fixed
+- **Byte-level 3MF XML scanner edge cases**: `ByteScanner` now matches namespace-prefixed closing tags (`</m:mesh>`, `</m:object>`, `</m:basematerials>`), skips `<!-- ... -->` comments, `<![CDATA[ ... ]]>`, and `<? ... ?>` processing instructions without breaking on embedded `>` bytes, ignores `>` inside quoted attribute values, handles self-closing `<object .../>` tags, and decodes XML character/named entities in metadata and material names.
+- **Unified Quick Look state lifecycle, non-destructive Show 3D, and APFS cache LRU**: clicking `"Show 3D"` keeps the 2D plate thumbnail, HUD, and plate switcher visible while the 3D mesh streams (and preserves them if 3D loading fails instead of leaving a blank grey view); `PreviewViewController` resets all preview state atomically on file switch and `viewWillDisappear()`; and `ThumbnailCache` uses bounded 10 MB reads, updates `contentAccessDate` on hits for accurate LRU eviction on `noatime` APFS volumes, and namespaces CLI cache entries under `com.andreymaltsev.3mf-quicklook/ThumbnailCache`.
+
 ## [1.6.3] - 2026-11-25
 
 ### Security

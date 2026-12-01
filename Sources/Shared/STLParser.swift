@@ -1,5 +1,5 @@
 import Foundation
-import SceneKit
+import simd
 
 public enum STLParserError: Error, LocalizedError {
     case cannotReadFile
@@ -32,7 +32,11 @@ public enum STLParser {
     ) throws -> MeshData {
         let data: Data
         do {
-            data = try BoundedFileReader.dataContents(of: fileURL, maxByteCount: limits.maxSTLFileBytes)
+            data = try BoundedFileReader.dataContents(
+                of: fileURL,
+                maxByteCount: limits.maxSTLFileBytes,
+                cancellation: cancellation
+            )
         } catch BoundedFileReader.ReadError.fileTooLarge {
             throw STLParserError.fileTooLarge
         }
@@ -456,51 +460,7 @@ public enum STLParser {
     /// Inline float parse over a byte range — handles sign, fraction, exponent.
     @inline(__always)
     private static func parseFloatBytes(base: UnsafePointer<UInt8>, range: Range<Int>) -> Float {
-        var i = range.lowerBound
-        let end = range.upperBound
-        guard i < end else { return 0 }
-
-        var negative = false
-        if base[i] == 0x2D {
-            negative = true; i += 1
-        } else if base[i] == 0x2B {
-            i += 1
-        }
-
-        var intPart: Double = 0
-        while i < end, base[i] >= 0x30, base[i] <= 0x39 {
-            intPart = intPart * 10 + Double(base[i] - 0x30)
-            i += 1
-        }
-        var fracPart: Double = 0
-        if i < end, base[i] == 0x2E {
-            i += 1
-            var divisor: Double = 10
-            while i < end, base[i] >= 0x30, base[i] <= 0x39 {
-                fracPart += Double(base[i] - 0x30) / divisor
-                divisor *= 10
-                i += 1
-            }
-        }
-        var result = intPart + fracPart
-        if i < end, base[i] == 0x65 || base[i] == 0x45 {
-            i += 1
-            var expNeg = false
-            if i < end, base[i] == 0x2D {
-                expNeg = true; i += 1
-            } else if i < end, base[i] == 0x2B {
-                i += 1
-            }
-            var exp = 0
-            while i < end, base[i] >= 0x30, base[i] <= 0x39 {
-                if exp <= 400 {
-                    exp = exp * 10 + Int(base[i] - 0x30)
-                }
-                i += 1
-            }
-            result *= pow(10.0, Double(expNeg ? -exp : exp))
-        }
-        return Float(negative ? -result : result)
+        FastFloatParser.parse(base: base, start: range.lowerBound, end: range.upperBound)
     }
 }
 

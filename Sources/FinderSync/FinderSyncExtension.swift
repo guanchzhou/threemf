@@ -4,31 +4,62 @@ import os
 
 private let log = Logger(subsystem: "com.andreymaltsev.3mf-quicklook", category: "FinderSync")
 
-/// Right-click menu provider for `.3mf` / `.stl` files. Lists installed slicers
-/// (Bambu Studio, OrcaSlicer, PrusaSlicer) and lets the user open the file in any of them.
+/// Right-click menu provider for `.3mf` / `.stl` / `.gcode` files. Discovers installed
+/// slicers dynamically via LaunchServices bundle IDs with `/Applications` + `~/Applications` fallbacks.
 final class FinderSyncExtension: FIFinderSync {
     private struct Slicer {
         let name: String
         let url: URL
     }
 
-    /// Candidate slicer apps. Listed in user-preferred order; we filter to those installed.
-    private static let candidates: [(name: String, paths: [String])] = [
-        ("Bambu Studio", ["/Applications/BambuStudio.app", "/Applications/Bambu Studio.app"]),
-        ("OrcaSlicer", ["/Applications/OrcaSlicer.app"]),
-        ("PrusaSlicer", ["/Applications/PrusaSlicer.app"]),
+    private struct SlicerCandidate {
+        let name: String
+        let bundleIdentifiers: [String]
+        let appNames: [String]
+    }
+
+    /// Candidate slicer apps in display order.
+    private static let candidates: [SlicerCandidate] = [
+        SlicerCandidate(
+            name: "Bambu Studio",
+            bundleIdentifiers: ["com.bambulab.bambu-studio"],
+            appNames: ["BambuStudio.app", "Bambu Studio.app"]
+        ),
+        SlicerCandidate(
+            name: "OrcaSlicer",
+            bundleIdentifiers: ["com.softfever.orca-slicer", "org.orca-slicer.OrcaSlicer"],
+            appNames: ["OrcaSlicer.app"]
+        ),
+        SlicerCandidate(
+            name: "PrusaSlicer",
+            bundleIdentifiers: ["com.prusa3d.slic3r"],
+            appNames: ["PrusaSlicer.app", "Original Prusa Drivers/PrusaSlicer.app"]
+        ),
+        SlicerCandidate(
+            name: "SuperSlicer",
+            bundleIdentifiers: ["com.supermerill.superslicer"],
+            appNames: ["SuperSlicer.app"]
+        ),
+        SlicerCandidate(
+            name: "UltiMaker Cura",
+            bundleIdentifiers: ["nl.ultimaker.cura"],
+            appNames: ["UltiMaker-Cura.app", "UltiMaker Cura.app", "Ultimaker Cura.app"]
+        ),
+        SlicerCandidate(
+            name: "Creality Print",
+            bundleIdentifiers: ["com.creality.crealityprint"],
+            appNames: ["Creality Print.app", "CrealityPrint.app"]
+        ),
     ]
 
-    /// Snapshotted at init so `menu(for:)` does not restat /Applications on every click.
+    /// Snapshotted at init so `menu(for:)` does not query LaunchServices on every click.
     private let slicers: [Slicer]
 
     override init() {
         slicers = Self.discoverInstalledSlicers()
         super.init()
-        // FIFinderSyncController only fires callbacks for items inside watched directories.
-        // Watch the home directory plus local mounted volumes only — skip network shares.
         FIFinderSyncController.default().directoryURLs = Self.watchedDirectories()
-        log.debug("FinderSync extension initialized")
+        log.debug("FinderSync extension initialized with \(self.slicers.count) slicer(s)")
     }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
@@ -71,9 +102,23 @@ final class FinderSyncExtension: FIFinderSync {
     }
 
     private static func discoverInstalledSlicers() -> [Slicer] {
-        candidates.compactMap { candidate in
-            for path in candidate.paths where FileManager.default.fileExists(atPath: path) {
-                return Slicer(name: candidate.name, url: URL(fileURLWithPath: path))
+        let userApps = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications", isDirectory: true)
+        let searchRoots = [URL(fileURLWithPath: "/Applications", isDirectory: true), userApps]
+
+        return candidates.compactMap { candidate in
+            for bundleID in candidate.bundleIdentifiers {
+                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                    return Slicer(name: candidate.name, url: url)
+                }
+            }
+            for root in searchRoots {
+                for appName in candidate.appNames {
+                    let candidateURL = root.appendingPathComponent(appName)
+                    if FileManager.default.fileExists(atPath: candidateURL.path) {
+                        return Slicer(name: candidate.name, url: candidateURL)
+                    }
+                }
             }
             return nil
         }

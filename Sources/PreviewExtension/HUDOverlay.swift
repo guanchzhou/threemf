@@ -178,6 +178,42 @@ final class HUDOverlay: NSVisualEffectView {
         label.stringValue = lines.joined(separator: "\n")
     }
 
+    /// Lightweight HUD shown over embedded 2D plate thumbnails before full 3D mesh load.
+    func updatePlatePreview(
+        fileSize: Int64,
+        plateNumber: Int,
+        plateCount: Int,
+        bambuPlate: BambuPlateInfo?
+    ) {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        let fileSizeStr = fileSize > 0 ? formatter.string(fromByteCount: fileSize) : "—"
+
+        var lines: [String] = []
+        if plateCount > 1 {
+            lines.append("\(String(localized: "Plate")): \(plateNumber) / \(plateCount)")
+        }
+        if let bp = bambuPlate {
+            if let title = bp.title, !title.isEmpty {
+                lines.append("\(String(localized: "Title")): \(title)")
+            }
+            if let machine = bp.machineId {
+                lines.append("\(String(localized: "Printer")): \(machine)")
+            }
+            if let g = bp.totalFilamentGrams {
+                lines.append("\(String(localized: "Filament")): \(String(format: "%.1f g", g))")
+            }
+            if let s = bp.predictionSeconds {
+                let h = s / 3600
+                let m = (s % 3600) / 60
+                let timeStr = h > 0 ? "\(h)h \(m)m" : "\(m)m"
+                lines.append("\(String(localized: "Print Time")): \(timeStr)")
+            }
+        }
+        lines.append("\(String(localized: "File")): \(fileSizeStr)")
+        label.stringValue = lines.joined(separator: "\n")
+    }
+
     /// Renders G-code stats in the same panel.
     func update(toolpathStats stats: ToolpathHUDStats) {
         let formatter = ByteCountFormatter()

@@ -3,18 +3,18 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// Guards against PNG pixel bombs: small compressed files that expand to huge bitmaps.
-enum SafePNGValidator {
-    static let maxPixelDimension = 8192
-    static let maxPixelCount = 16_777_216 // 16 MP
+public enum SafePNGValidator {
+    public static let maxPixelDimension = 8192
+    public static let maxPixelCount = 16_777_216 // 16 MP
 
     private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
-    enum ValidationError: Error {
+    public enum ValidationError: Error, Equatable {
         case invalidImage
         case dimensionsTooLarge
     }
 
-    static func validatePNGData(_ data: Data) throws {
+    public static func validatePNGData(_ data: Data) throws {
         _ = try validatedSource(data)
     }
 
@@ -46,7 +46,7 @@ enum SafePNGValidator {
     }
 
     /// Overflow-safe dimension check. `width * height` on a crafted IHDR can trap.
-    static func isAllowedPixelSize(width: Int, height: Int) -> Bool {
+    public static func isAllowedPixelSize(width: Int, height: Int) -> Bool {
         guard width > 0, height > 0,
               width <= maxPixelDimension, height <= maxPixelDimension
         else { return false }
@@ -56,7 +56,7 @@ enum SafePNGValidator {
 
     /// Validates the PNG, then decodes it eagerly with its longest edge at most `maxPixelSize`
     /// so the full-resolution bitmap is never allocated. Smaller images are not upscaled.
-    static func cgImage(fromPNG data: Data, maxPixelSize: Int) -> CGImage? {
+    public static func cgImage(fromPNG data: Data, maxPixelSize: Int) -> CGImage? {
         guard maxPixelSize > 0, let source = try? validatedSource(data) else { return nil }
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

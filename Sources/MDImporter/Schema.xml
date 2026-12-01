@@ -8,7 +8,23 @@
             <allattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_vertexCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM com_andreymaltsev_threemf_slicer</allattrs>
             <displayattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_slicer</displayattrs>
         </type>
+        <type name="org.3mfconsortium.3mf">
+            <allattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_vertexCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM com_andreymaltsev_threemf_slicer</allattrs>
+            <displayattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_slicer</displayattrs>
+        </type>
+        <type name="public.3mf">
+            <allattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_vertexCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM com_andreymaltsev_threemf_slicer</allattrs>
+            <displayattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_slicer</displayattrs>
+        </type>
         <type name="com.bambulab.3mf">
+            <allattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_vertexCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM com_andreymaltsev_threemf_slicer</allattrs>
+            <displayattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_slicer</displayattrs>
+        </type>
+        <type name="com.prusaslicer.3mf">
+            <allattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_vertexCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM com_andreymaltsev_threemf_slicer</allattrs>
+            <displayattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_slicer</displayattrs>
+        </type>
+        <type name="com.orcaslicer.3mf">
             <allattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_vertexCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM com_andreymaltsev_threemf_slicer</allattrs>
             <displayattrs>com_andreymaltsev_threemf_triangleCount com_andreymaltsev_threemf_slicer</displayattrs>
         </type>
@@ -17,6 +33,18 @@
             <displayattrs>com_andreymaltsev_threemf_triangleCount</displayattrs>
         </type>
         <type name="com.andreymaltsev.gcode">
+            <allattrs>com_andreymaltsev_threemf_layerCount com_andreymaltsev_threemf_segmentCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM</allattrs>
+            <displayattrs>com_andreymaltsev_threemf_layerCount com_andreymaltsev_threemf_segmentCount</displayattrs>
+        </type>
+        <type name="public.gcode">
+            <allattrs>com_andreymaltsev_threemf_layerCount com_andreymaltsev_threemf_segmentCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM</allattrs>
+            <displayattrs>com_andreymaltsev_threemf_layerCount com_andreymaltsev_threemf_segmentCount</displayattrs>
+        </type>
+        <type name="com.ultimaker.cura.gcode">
+            <allattrs>com_andreymaltsev_threemf_layerCount com_andreymaltsev_threemf_segmentCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM</allattrs>
+            <displayattrs>com_andreymaltsev_threemf_layerCount com_andreymaltsev_threemf_segmentCount</displayattrs>
+        </type>
+        <type name="org.reprap.gcode">
             <allattrs>com_andreymaltsev_threemf_layerCount com_andreymaltsev_threemf_segmentCount com_andreymaltsev_threemf_widthMM com_andreymaltsev_threemf_depthMM com_andreymaltsev_threemf_heightMM</allattrs>
             <displayattrs>com_andreymaltsev_threemf_layerCount com_andreymaltsev_threemf_segmentCount</displayattrs>
         </type>

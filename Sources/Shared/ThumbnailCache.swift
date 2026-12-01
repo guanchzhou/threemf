@@ -45,14 +45,28 @@ public enum ThumbnailCache {
         return try body()
     }
 
+    /// Hard cap on any single cached thumbnail file read back from disk.
+    private static let maxCachedEntryBytes = 10 * 1024 * 1024
+
     /// Returns cached PNG data for `url` if a fresh entry exists, else nil.
     /// `extraKey` lets a single source file produce multiple cache entries (e.g. per
     /// plate for Bambu 3MFs) without aliasing — the key combines source path/size/mtime
     /// with the extra string.
     public static func cachedThumbnail(for url: URL, extraKey: String = "") -> Data? {
         guard let key = cacheKey(for: url, extraKey: extraKey) else { return nil }
-        let file = cacheFileURL(for: key)
-        return try? Data(contentsOf: file)
+        var file = cacheFileURL(for: key)
+        guard let data = try? BoundedFileReader.dataContents(
+            of: file,
+            maxByteCount: maxCachedEntryBytes
+        ) else {
+            return nil
+        }
+        // APFS mounts with `noatime` by default; update `contentAccessDate` explicitly on
+        // hits so active thumbnails are not evicted ahead of colder entries.
+        var values = URLResourceValues()
+        values.contentAccessDate = Date()
+        try? file.setResourceValues(values)
+        return data
     }
 
     /// Stores PNG data for `url`. Best-effort: errors are silently ignored (the worst case
@@ -192,6 +206,13 @@ public enum ThumbnailCache {
         }
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
+        // Sandboxed App/Extension containers already scope `.cachesDirectory` to their own
+        // container; non-sandboxed callers (`threemf-cli`) namespace under our app bundle ID.
+        if Bundle.main.bundleIdentifier == nil {
+            return caches
+                .appendingPathComponent("com.andreymaltsev.3mf-quicklook", isDirectory: true)
+                .appendingPathComponent(subdirectory, isDirectory: true)
+        }
         return caches.appendingPathComponent(subdirectory, isDirectory: true)
     }
 

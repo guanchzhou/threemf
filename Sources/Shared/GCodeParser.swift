@@ -47,7 +47,11 @@ public enum GCodeParser {
     ) throws -> ToolpathData {
         let data: Data
         do {
-            data = try BoundedFileReader.dataContents(of: fileURL, maxByteCount: limits.maxGCodeFileBytes)
+            data = try BoundedFileReader.dataContents(
+                of: fileURL,
+                maxByteCount: limits.maxGCodeFileBytes,
+                cancellation: cancellation
+            )
         } catch BoundedFileReader.ReadError.fileTooLarge {
             throw GCodeParserError.fileTooLarge
         }
@@ -78,17 +82,23 @@ public enum GCodeParser {
         var lastLayerZ: Float = -.infinity
         var lastExtrudedZ: Float = -.infinity
         var extrudedOnCurrentLayer = false
-        var totalExtrudedMM: Float = 0
-        var totalTravelMM: Float = 0
+        var totalExtrudedDouble: Double = 0
+        var totalTravelDouble: Double = 0
         var estimatedSeconds: Double = 0
         var absoluteE = true
         var absoluteXYZ = true
         var planeIsXY = true
-        let downsampleBudget: Int? = outputSegmentBudget.map { requested in
+        let retainsSegments = outputSegmentBudget != 0
+        let downsampleBudget: Int? = if let requested = outputSegmentBudget, requested > 0 {
             max(2, min(requested, limits.maxGCodeSegments))
+        } else {
+            nil
         }
         var keepStride = 1
         var moveIndex = 0
+        var totalEmittedSegments = 0
+        var boundsMin = simd_float3.zero
+        var boundsMax = simd_float3.zero
         var hitSegmentCap = false
 
         try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -100,8 +110,17 @@ public enum GCodeParser {
             var poller = CancellationPoller(cancellation)
 
             func emitSegment(from start: simd_float3, to end: simd_float3, extrudes: Bool) {
-                var keepsSegment = true
-                if let budget = downsampleBudget {
+                if totalEmittedSegments == 0 {
+                    boundsMin = simd_min(start, end)
+                    boundsMax = simd_max(start, end)
+                } else {
+                    boundsMin = simd_min(boundsMin, simd_min(start, end))
+                    boundsMax = simd_max(boundsMax, simd_max(start, end))
+                }
+                totalEmittedSegments += 1
+
+                var keepsSegment = retainsSegments
+                if retainsSegments, let budget = downsampleBudget {
                     if segments.count >= budget {
                         compactEvenIndices(&segments)
                         if keepStride < Int.max / 2 {
@@ -121,15 +140,15 @@ public enum GCodeParser {
                         layerIndex: layerIndex
                     )
                     if computesStatistics {
-                        let len = segment.length
-                        if len > 0 {
+                        let len = Double(segment.length)
+                        if len.isFinite, len > 0 {
                             if extrudes {
-                                totalExtrudedMM += len
+                                totalExtrudedDouble += len
                             } else {
-                                totalTravelMM += len
+                                totalTravelDouble += len
                             }
-                            if feedrate > 0 {
-                                estimatedSeconds += Double(len) / Double(feedrate / 60)
+                            if feedrate.isFinite, feedrate > 0 {
+                                estimatedSeconds += len / (Double(feedrate) / 60)
                             }
                         }
                     }
@@ -138,8 +157,10 @@ public enum GCodeParser {
                     }
                 }
 
-                if downsampleBudget == nil, segments.count >= limits.maxGCodeSegments {
+                if retainsSegments, downsampleBudget == nil, segments.count >= limits.maxGCodeSegments {
                     log.notice("GCodeParser: reached maxSegments cap (\(limits.maxGCodeSegments)); truncating")
+                    hitSegmentCap = true
+                } else if !retainsSegments, totalEmittedSegments >= limits.maxGCodeSegments {
                     hitSegmentCap = true
                 }
             }
@@ -352,8 +373,10 @@ public enum GCodeParser {
                     case 0x45, 0x65: // E
                         newE = value
                         sawE = true
-                    case 0x46, 0x66: // F (sticky across moves)
-                        feedrate = value
+                    case 0x46, 0x66: // F (sticky across moves; ignore non-finite / negative)
+                        if value.isFinite, value >= 0 {
+                            feedrate = value
+                        }
                     case 0x49, 0x69: // I
                         iOffset = value
                         sawI = true
@@ -514,23 +537,30 @@ public enum GCodeParser {
             }
         }
 
-        guard !segments.isEmpty else {
+        guard totalEmittedSegments > 0 else {
             throw GCodeParserError.noSegments
         }
-        // Sanitize the ETA before it leaves the parser. Crafted coords (Inf via a `1e999`
-        // token, or huge-finite via `1e30`) drive this non-finite or absurdly large; a
-        // downstream `Int(estimatedSeconds)` (HUD ETA, CLI) would then trap and crash the
-        // preview. Clamp to [0, 100 years] — anything beyond that is meaningless and
-        // keeps every consumer's Int cast in range. Root-cause fix, protects all callers.
+        // Sanitize the ETA and lengths before they leave the parser. Crafted coords (Inf via
+        // a `1e999` token, or huge-finite via `1e30`) drive these non-finite or absurdly large;
+        // downstream `Int(...)` or `JSONEncoder` would then trap or throw.
         let safeSeconds = estimatedSeconds.isFinite
             ? min(max(estimatedSeconds, 0), 3_153_600_000) // 100 * 365.25 * 24 * 3600
             : 0
+        let maxFloatAsDouble = Double(Float.greatestFiniteMagnitude)
+        let safeExtruded = totalExtrudedDouble.isFinite
+            ? Float(min(max(totalExtrudedDouble, 0), maxFloatAsDouble))
+            : 0
+        let safeTravel = totalTravelDouble.isFinite
+            ? Float(min(max(totalTravelDouble, 0), maxFloatAsDouble))
+            : 0
         return ToolpathData(
             segments: segments,
+            totalSegmentCount: totalEmittedSegments,
             layerCount: layerIndex + 1,
-            totalExtrudedMM: totalExtrudedMM,
-            totalTravelMM: totalTravelMM,
-            estimatedSeconds: safeSeconds
+            totalExtrudedMM: safeExtruded,
+            totalTravelMM: safeTravel,
+            estimatedSeconds: safeSeconds,
+            precomputedBoundingBox: BoundingBox(min: boundsMin, max: boundsMax)
         )
     }
 
@@ -550,47 +580,6 @@ public enum GCodeParser {
     /// Inline float parser over a byte range. Handles sign, fraction, exponent.
     @inline(__always)
     private static func parseFloat(base: UnsafePointer<UInt8>, start: Int, end: Int) -> Float {
-        var i = start
-        guard i < end else { return 0 }
-        var negative = false
-        if base[i] == 0x2D {
-            negative = true; i += 1
-        } else if base[i] == 0x2B {
-            i += 1
-        }
-        var intPart: Double = 0
-        while i < end, base[i] >= 0x30, base[i] <= 0x39 {
-            intPart = intPart * 10 + Double(base[i] - 0x30)
-            i += 1
-        }
-        var fracPart: Double = 0
-        if i < end, base[i] == 0x2E {
-            i += 1
-            var divisor: Double = 10
-            while i < end, base[i] >= 0x30, base[i] <= 0x39 {
-                fracPart += Double(base[i] - 0x30) / divisor
-                divisor *= 10
-                i += 1
-            }
-        }
-        var result = intPart + fracPart
-        if i < end, base[i] == 0x65 || base[i] == 0x45 {
-            i += 1
-            var expNeg = false
-            if i < end, base[i] == 0x2D {
-                expNeg = true; i += 1
-            } else if i < end, base[i] == 0x2B {
-                i += 1
-            }
-            var exp = 0
-            while i < end, base[i] >= 0x30, base[i] <= 0x39 {
-                if exp <= 400 {
-                    exp = exp * 10 + Int(base[i] - 0x30)
-                }
-                i += 1
-            }
-            result *= pow(10.0, Double(expNeg ? -exp : exp))
-        }
-        return Float(negative ? -result : result)
+        FastFloatParser.parse(base: base, start: start, end: end)
     }
 }

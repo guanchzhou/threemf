@@ -46,6 +46,13 @@ public enum ThreeMFExtractor {
         }
     }
 
+    private static let smallThumbnailPaths = [
+        "Metadata/plate_1_small.png",
+        "Metadata/plate_2_small.png",
+        "Metadata/thumbnail_small.png",
+        "Auxiliaries/.thumbnails/thumbnail_small.png",
+    ]
+
     private static let knownThumbnailPaths = [
         "Metadata/plate_1.png",
         "Metadata/plate_2.png",
@@ -56,6 +63,8 @@ public enum ThreeMFExtractor {
         "Metadata/top_2.png",
         "Metadata/top_3.png",
         "Metadata/top_4.png",
+        "Auxiliaries/.thumbnails/thumbnail_middle.png",
+        "Auxiliaries/.thumbnails/thumbnail_3mf.png",
         "thumbnail/thumbnail1.png",
         "thumbnail/thumbnail.png",
         "3D/Metadata/thumbnail.png",
@@ -63,7 +72,8 @@ public enum ThreeMFExtractor {
 
     public static func extractThumbnail(
         from fileURL: URL,
-        cancellation: ParseCancellation? = nil
+        cancellation: ParseCancellation? = nil,
+        preferredMaxPixelSize: Int? = nil
     ) throws -> Data {
         try cancellation?.check()
         let archive: ThreeMFArchive
@@ -72,15 +82,21 @@ public enum ThreeMFExtractor {
         } catch {
             throw ThreeMFExtractorError.cannotOpenArchive
         }
-        return try extractThumbnail(from: archive, cancellation: cancellation)
+        return try extractThumbnail(
+            from: archive,
+            cancellation: cancellation,
+            preferredMaxPixelSize: preferredMaxPixelSize
+        )
     }
 
     /// Returns the first candidate that extracts and validates as a PNG. A corrupt or oversized
     /// candidate does not end the search until the aggregate decompression budget is exhausted;
-    /// cancellation aborts immediately.
+    /// cancellation aborts immediately. When `preferredMaxPixelSize <= 128`, small Finder icon
+    /// renders (`plate_1_small.png`) are preferred before multi-megabyte full plate renders.
     static func extractThumbnail(
         from archive: ThreeMFArchive,
         cancellation: ParseCancellation? = nil,
+        preferredMaxPixelSize: Int? = nil,
         aggregateByteBudget: Int = maxAggregateExtractBytes
     ) throws -> Data {
         var sawTooLarge = false
@@ -106,7 +122,13 @@ public enum ThreeMFExtractor {
             return nil
         }
 
-        for path in knownThumbnailPaths {
+        let priorityPaths: [String] = if let maxPx = preferredMaxPixelSize, maxPx <= 128 {
+            smallThumbnailPaths + knownThumbnailPaths
+        } else {
+            knownThumbnailPaths
+        }
+
+        for path in priorityPaths {
             try cancellation?.check()
             guard budget.remaining > 0 else { break }
             guard let entry = archive.entry(path) else { continue }
@@ -123,7 +145,9 @@ public enum ThreeMFExtractor {
             guard budget.remaining > 0 else { break }
             let path = entry.path.lowercased()
             guard path.hasSuffix(".png"),
-                  path.hasPrefix("metadata/") || path.hasPrefix("thumbnail/"),
+                  path.hasPrefix("metadata/")
+                  || path.hasPrefix("thumbnail/")
+                  || path.hasPrefix("auxiliaries/.thumbnails/"),
                   !tried.contains(entry.path)
             else { continue }
             candidates += 1

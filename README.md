@@ -72,6 +72,7 @@ threemf-cli validate <file>                                            # parses 
 threemf-cli thumbnail <input> <output.png> [--size N] [--plate N] [--cache] # renders 3D/toolpath thumbnail (default 512×512)
 threemf-cli batch info <files...>                                      # parallel JSONL info across files
 threemf-cli batch validate <files...>                                  # parallel PASS/FAIL validation across files
+threemf-cli --version                                                  # prints version
 ```
 
 ## Requirements

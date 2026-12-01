@@ -9,6 +9,7 @@ on:
       - "project.yml"
       - "Package.swift"
       - "Package.resolved"
+      - "sbom.json"
       - ".swiftformat"
       - ".github/workflows/test.yml"
   pull_request:
@@ -19,6 +20,7 @@ on:
       - "project.yml"
       - "Package.swift"
       - "Package.resolved"
+      - "sbom.json"
       - ".swiftformat"
       - ".github/workflows/test.yml"
 
@@ -36,14 +38,40 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode project
-        run: xcodegen generate
+      - name: Generate Xcode project and pin SwiftPM lockfile
+        run: |
+          xcodegen generate
+          mkdir -p threemf.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          cp Package.resolved threemf.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+
+      - name: Verify SBOM matches Package.resolved
+        run: |
+          python3 - <<'PY'
+          import json
+          sbom = json.load(open("sbom.json"))
+          resolved = json.load(open("Package.resolved"))
+          sbom_zf = next(c["version"] for c in sbom["components"] if c["name"] == "ZIPFoundation")
+          pin_zf = next(p["state"]["version"] for p in resolved["pins"] if p["identity"] == "zipfoundation")
+          assert sbom_zf == pin_zf, f"SBOM {sbom_zf} != Package.resolved {pin_zf}"
+          PY
 
       - name: Build
-        run: xcodebuild -project threemf.xcodeproj -scheme ThreeMFQuickLook -configuration Release build CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0
+        run: xcodebuild -project threemf.xcodeproj -scheme ThreeMFQuickLook -configuration Release -onlyUsePackageVersionsFromResolvedFile build CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0
+
+      - name: Verify headless MDImporter linkage and plugin exports
+        run: |
+          set -e
+          MD_BIN=$(find ~/Library/Developer/Xcode/DerivedData -path "*/Release/threemf.app/Contents/Library/Spotlight/ThreeMFMDImporter.mdimporter/Contents/MacOS/ThreeMFMDImporter" | head -1)
+          test -n "$MD_BIN"
+          if otool -L "$MD_BIN" | grep -E "SceneKit|AppKit"; then
+            echo "FAIL: ThreeMFMDImporter must remain headless (no SceneKit/AppKit linkage)"
+            exit 1
+          fi
+          nm -gU "$MD_BIN" | grep -q "_MetadataImporterPluginFactory"
+          nm -gU "$MD_BIN" | grep -q "_GetMetadataForFile"
 
       - name: Test (Xcode)
-        run: xcodebuild -project threemf.xcodeproj -scheme ThreeMFTests -configuration Debug test CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0
+        run: xcodebuild -project threemf.xcodeproj -scheme ThreeMFTests -configuration Debug -onlyUsePackageVersionsFromResolvedFile test CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=14.0
 
       - name: Build & Test (SwiftPM)
         run: swift test

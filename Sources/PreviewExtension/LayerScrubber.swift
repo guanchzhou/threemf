@@ -1,13 +1,22 @@
 import AppKit
 
-/// Compact slider + label pinned at the bottom of the preview to scrub through G-code
-/// layers. Calls back with the topmost visible layer index (0-based, inclusive).
+/// Compact slider + label + mode toggle pinned at the bottom of the preview to scrub
+/// through G-code layers cumulatively (`0...layer`) or one layer at a time (`layer...layer`).
 final class LayerScrubber: NSVisualEffectView {
     private let slider = NSSlider()
     private let label = NSTextField(labelWithString: "")
+    private let modeButton = NSButton()
     private let layerCount: Int
 
+    var singleLayerOnly = false {
+        didSet {
+            updateModeButton()
+            updateLabel()
+        }
+    }
+
     var onChange: ((Int) -> Void)?
+    var onToggleSingleLayer: (() -> Void)?
 
     init(layerCount: Int) {
         self.layerCount = max(1, layerCount)
@@ -53,17 +62,30 @@ final class LayerScrubber: NSVisualEffectView {
 
         label.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         label.textColor = .labelColor
+        label.setContentHuggingPriority(.required, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         updateLabel()
 
-        addSubview(slider)
+        modeButton.bezelStyle = .inline
+        modeButton.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        modeButton.target = self
+        modeButton.action = #selector(modeButtonTapped)
+        modeButton.toolTip = String(localized: "Toggle single-layer vs cumulative view (L)")
+        modeButton.setContentHuggingPriority(.required, for: .horizontal)
+        modeButton.translatesAutoresizingMaskIntoConstraints = false
+        updateModeButton()
+
         addSubview(label)
+        addSubview(slider)
+        addSubview(modeButton)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
             slider.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 10),
-            slider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            slider.trailingAnchor.constraint(equalTo: modeButton.leadingAnchor, constant: -10),
             slider.centerYAnchor.constraint(equalTo: centerYAnchor),
+            modeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            modeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             heightAnchor.constraint(equalToConstant: 32),
         ])
     }
@@ -71,6 +93,16 @@ final class LayerScrubber: NSVisualEffectView {
     @objc private func sliderChanged(_: Any?) {
         updateLabel()
         onChange?(currentLayer)
+    }
+
+    @objc private func modeButtonTapped() {
+        onToggleSingleLayer?()
+    }
+
+    private func updateModeButton() {
+        modeButton.title = singleLayerOnly
+            ? String(localized: "Single")
+            : String(localized: "All ≤")
     }
 
     private func updateLabel() {
