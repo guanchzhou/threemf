@@ -13,12 +13,93 @@ struct ThreeMFQuickLookApp: App {
     }
 }
 
+private struct SendableSceneBox: @unchecked Sendable {
+    let scene: SCNScene
+}
+
+@MainActor
+private final class HostPreviewModel: ObservableObject {
+    @Published var previewScene: SCNScene?
+    @Published var previewSummary: String?
+    @Published var previewError: String?
+    @Published var isLoading = false
+
+    func closePreview() {
+        previewScene = nil
+        previewSummary = nil
+    }
+
+    func loadPreview(from url: URL) {
+        isLoading = true
+        previewError = nil
+        Task {
+            do {
+                let built = try await Task.detached(priority: .userInitiated) {
+                    try Self.buildSceneOffMain(from: url)
+                }.value
+                isLoading = false
+                previewScene = built.box.scene
+                previewSummary = built.summary
+            } catch {
+                isLoading = false
+                previewError = error.localizedDescription
+            }
+        }
+    }
+
+    private nonisolated static func buildSceneOffMain(
+        from url: URL
+    ) throws -> (box: SendableSceneBox, summary: String) {
+        let ext = url.pathExtension.lowercased()
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        let scene: SCNScene
+        let summary: String
+        switch ext {
+        case "3mf":
+            let fullMesh = try ThreeMFMeshParser.parseMesh(
+                from: url,
+                limits: .quickLook,
+                computesNormals: false
+            )
+            var displayMesh = fullMesh.plates.count > 1 ? fullMesh.submesh(plateIndex: 0) : fullMesh
+            try displayMesh.computeNormals()
+            scene = SceneBuilder.buildScene(from: displayMesh)
+            let plateNote = fullMesh.plates.count > 1 ? " · Plate 1/\(fullMesh.plates.count)" : ""
+            summary = "\(url.lastPathComponent)\(plateNote) · \((displayMesh.indices.count / 3).formatted()) tris"
+        case "stl":
+            let mesh = try STLParser.parseMesh(from: url, limits: .quickLook)
+            scene = SceneBuilder.buildScene(from: mesh)
+            summary = "\(url.lastPathComponent) · \((mesh.indices.count / 3).formatted()) tris"
+        case "gcode":
+            let toolpath = try GCodeParser.parse(
+                from: url,
+                limits: .quickLook,
+                outputSegmentBudget: ResourceLimits.quickLook.previewGCodeSegments
+            )
+            scene = ToolpathSceneBuilder.buildScene(from: toolpath)
+            summary = "\(url.lastPathComponent) · \(toolpath.layerCount.formatted()) layers"
+        default:
+            throw PreviewLoadError.unsupported
+        }
+        return (SendableSceneBox(scene: scene), summary)
+    }
+
+    private enum PreviewLoadError: LocalizedError {
+        case unsupported
+        var errorDescription: String? {
+            "Unsupported file format (expected .3mf, .stl, or .gcode)"
+        }
+    }
+}
+
 @MainActor
 private struct HostStatusView: View {
-    @State private var previewScene: SCNScene?
-    @State private var previewSummary: String?
-    @State private var previewError: String?
-    @State private var isLoading = false
+    @StateObject private var model = HostPreviewModel()
 
     private var versionString: String {
         let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.7.0"
@@ -26,8 +107,9 @@ private struct HostStatusView: View {
     }
 
     var body: some View {
+        let modelRef = model
         VStack(spacing: 16) {
-            if let previewScene {
+            if let previewScene = model.previewScene {
                 ZStack(alignment: .topLeading) {
                     SceneView(
                         scene: previewScene,
@@ -37,7 +119,7 @@ private struct HostStatusView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                     HStack(spacing: 8) {
-                        if let previewSummary {
+                        if let previewSummary = model.previewSummary {
                             Text(previewSummary)
                                 .font(.system(.caption, design: .monospaced))
                                 .padding(.horizontal, 10)
@@ -46,8 +128,7 @@ private struct HostStatusView: View {
                         }
                         Spacer()
                         Button("Close Preview") {
-                            self.previewScene = nil
-                            self.previewSummary = nil
+                            model.closePreview()
                         }
                         .controlSize(.small)
                     }
@@ -76,10 +157,10 @@ private struct HostStatusView: View {
                     FormatBadge(ext: ".gcode", detail: "Layers + Arcs")
                 }
 
-                if isLoading {
+                if model.isLoading {
                     ProgressView("Loading model…")
                         .controlSize(.small)
-                } else if let previewError {
+                } else if let previewError = model.previewError {
                     Text(previewError)
                         .font(.caption)
                         .foregroundStyle(.red)
@@ -114,13 +195,13 @@ private struct HostStatusView: View {
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 guard let url else { return }
                 Task { @MainActor in
-                    loadPreview(from: url)
+                    modelRef.loadPreview(from: url)
                 }
             }
             return true
         }
         .onOpenURL { url in
-            loadPreview(from: url)
+            model.loadPreview(from: url)
         }
     }
 
@@ -131,7 +212,7 @@ private struct HostStatusView: View {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = ["3mf", "stl", "gcode"].compactMap { UTType(filenameExtension: $0) }
         if panel.runModal() == .OK, let url = panel.url {
-            loadPreview(from: url)
+            model.loadPreview(from: url)
         }
     }
 
@@ -144,70 +225,6 @@ private struct HostStatusView: View {
             if let url = URL(string: raw), NSWorkspace.shared.open(url) {
                 return
             }
-        }
-    }
-
-    private func loadPreview(from url: URL) {
-        isLoading = true
-        previewError = nil
-        let ext = url.pathExtension.lowercased()
-        let accessed = url.startAccessingSecurityScopedResource()
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer {
-                if accessed {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-            do {
-                let scene: SCNScene
-                let summary: String
-                switch ext {
-                case "3mf":
-                    let fullMesh = try ThreeMFMeshParser.parseMesh(
-                        from: url,
-                        limits: .quickLook,
-                        computesNormals: false
-                    )
-                    var displayMesh = fullMesh.plates.count > 1 ? fullMesh.submesh(plateIndex: 0) : fullMesh
-                    try displayMesh.computeNormals()
-                    scene = SceneBuilder.buildScene(from: displayMesh)
-                    let plateNote = fullMesh.plates.count > 1 ? " · Plate 1/\(fullMesh.plates.count)" : ""
-                    summary = "\(url.lastPathComponent)\(plateNote) · \((displayMesh.indices.count / 3).formatted()) tris"
-                case "stl":
-                    let mesh = try STLParser.parseMesh(from: url, limits: .quickLook)
-                    scene = SceneBuilder.buildScene(from: mesh)
-                    summary = "\(url.lastPathComponent) · \((mesh.indices.count / 3).formatted()) tris"
-                case "gcode":
-                    let toolpath = try GCodeParser.parse(
-                        from: url,
-                        limits: .quickLook,
-                        outputSegmentBudget: ResourceLimits.quickLook.previewGCodeSegments
-                    )
-                    scene = ToolpathSceneBuilder.buildScene(from: toolpath)
-                    summary = "\(url.lastPathComponent) · \(toolpath.layerCount.formatted()) layers"
-                default:
-                    throw PreviewLoadError.unsupported
-                }
-                nonisolated(unsafe) let builtScene = scene
-                DispatchQueue.main.async {
-                    self.isLoading = false
-                    self.previewScene = builtScene
-                    self.previewSummary = summary
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isLoading = false
-                    self.previewError = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private enum PreviewLoadError: LocalizedError {
-        case unsupported
-        var errorDescription: String? {
-            "Unsupported file format (expected .3mf, .stl, or .gcode)"
         }
     }
 }

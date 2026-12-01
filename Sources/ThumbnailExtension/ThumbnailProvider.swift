@@ -17,7 +17,9 @@ class ThumbnailProvider: QLThumbnailProvider {
 
     /// Shared Metal device + bounded concurrency across fallback 3D SceneKit renders so a
     /// Finder folder of uncached STL/G-code files cannot exhaust XPC Jetsam limits.
-    private static let sharedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+    /// `MTLDevice` is thread-safe by Apple contract; `nonisolated(unsafe)` bridges SDKs prior
+    /// to macOS 26 where the `MTLDevice` protocol lacked an explicit `Sendable` conformance.
+    private nonisolated(unsafe) static let sharedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
     private static let sceneRenderSemaphore = DispatchSemaphore(value: 2)
 
     override func provideThumbnail(
