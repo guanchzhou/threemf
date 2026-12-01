@@ -39,6 +39,7 @@
 				<string>com.bambulab.3mf</string>
 				<string>com.prusaslicer.3mf</string>
 				<string>com.orcaslicer.3mf</string>
+				<string>com.shapr3d.3d-manufacturing.3mf</string>
 				<string>public.standard-tesselated-geometry-format</string>
 				<string>com.andreymaltsev.gcode</string>
 				<string>public.gcode</string>
@@ -169,6 +170,24 @@
 			<string>com.orcaslicer.3mf</string>
 			<key>UTTypeDescription</key>
 			<string>OrcaSlicer 3MF Project</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.3d-content</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>3mf</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.shapr3d.3d-manufacturing.3mf</string>
+			<key>UTTypeDescription</key>
+			<string>Shapr3D 3MF Model</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
