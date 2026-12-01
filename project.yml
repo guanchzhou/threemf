@@ -29,7 +29,7 @@ settings:
 packages:
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
-    exactVersion: "0.9.20"
+    exactVersion: "0.9.21"
 
 targets:
   ThreeMFQuickLook:
