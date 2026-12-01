@@ -102,7 +102,7 @@ private struct HostStatusView: View {
     @StateObject private var model = HostPreviewModel()
 
     private var versionString: String {
-        let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.7.0"
+        let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.7.1"
         return "v\(shortVersion) · Build \(BuildInfo.gitHash)"
     }
 
