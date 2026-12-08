@@ -5,213 +5,245 @@ import ZIPFoundation
 
 @MainActor
 final class PreviewExtensionTests: XCTestCase {
-    private var defaultsSuiteName: String!
-    private var userDefaults: UserDefaults!
-    private var hostWindow: NSWindow!
+    @MainActor
+    private struct Harness {
+        let userDefaults: UserDefaults
+        let hostWindow: NSWindow
 
-    override func setUp() async throws {
-        try await super.setUp()
-        defaultsSuiteName = "PreviewExtensionTests.\(UUID().uuidString)"
-        userDefaults = UserDefaults(suiteName: defaultsSuiteName)!
-        hostWindow = NSWindow(
+        func host(vc: PreviewViewController) {
+            hostWindow.contentView = vc.view
+            vc.view.frame = hostWindow.contentView!.bounds
+            vc.view.autoresizingMask = [.width, .height]
+            vc.view.layoutSubtreeIfNeeded()
+        }
+
+        func resize(to size: NSSize) {
+            hostWindow.setContentSize(size)
+            hostWindow.contentView?.layoutSubtreeIfNeeded()
+        }
+
+        func keyEvent(characters: String, keyCode: UInt16) -> NSEvent {
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: hostWindow.windowNumber,
+                context: nil,
+                characters: characters,
+                charactersIgnoringModifiers: characters,
+                isARepeat: false,
+                keyCode: keyCode
+            )!
+        }
+    }
+
+    private func withHarness(_ body: (Harness) async throws -> Void) async throws {
+        let suiteName = "PreviewExtensionTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        hostWindow.isReleasedWhenClosed = false
-    }
-
-    override func tearDown() async throws {
-        hostWindow.contentView = nil
-        hostWindow.orderOut(nil)
-        hostWindow = nil
-        userDefaults.removePersistentDomain(forName: defaultsSuiteName)
-        userDefaults = nil
-        defaultsSuiteName = nil
-        try await super.tearDown()
+        window.isReleasedWhenClosed = false
+        defer {
+            window.contentView = nil
+            window.orderOut(nil)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        try await body(Harness(userDefaults: defaults, hostWindow: window))
     }
 
     // MARK: - Issue #36 default HUD invariants
 
     func testDefaultHiddenHUD_acrossAllPreviewModes() async throws {
-        let small3MF = try makeSmall3MF()
-        let large3MF = try makeLargePlate3MF()
-        let stl = try makeTinySTL()
-        let gcode = try makeTinyGCode()
-        defer {
-            try? FileManager.default.removeItem(at: small3MF)
-            try? FileManager.default.removeItem(at: large3MF)
-            try? FileManager.default.removeItem(at: stl)
-            try? FileManager.default.removeItem(at: gcode)
+        try await withHarness { h in
+            let small3MF = try makeSmall3MF()
+            let large3MF = try makeLargePlate3MF()
+            let stl = try makeTinySTL()
+            let gcode = try makeTinyGCode()
+            defer {
+                try? FileManager.default.removeItem(at: small3MF)
+                try? FileManager.default.removeItem(at: large3MF)
+                try? FileManager.default.removeItem(at: stl)
+                try? FileManager.default.removeItem(at: gcode)
+            }
+
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+
+            try await loadPreview(vc: vc, url: large3MF)
+            assertFreshHUDHidden(vc: vc)
+            XCTAssertNotNil(vc.currentPlateImageView)
+            XCTAssertNotNil(vc.currentShow3DButton)
+
+            try await loadPreview(vc: vc, url: small3MF)
+            assertFreshHUDHidden(vc: vc)
+            XCTAssertNotNil(vc.currentSceneView)
+
+            try await loadPreview(vc: vc, url: stl)
+            assertFreshHUDHidden(vc: vc)
+            XCTAssertNotNil(vc.currentSceneView)
+
+            try await loadPreview(vc: vc, url: gcode)
+            assertFreshHUDHidden(vc: vc)
+            XCTAssertNotNil(vc.currentSceneView)
         }
-
-        let vc = PreviewViewController(userDefaults: userDefaults)
-        host(vc: vc)
-
-        try await loadPreview(vc: vc, url: large3MF)
-        assertFreshHUDHidden(vc: vc)
-        XCTAssertNotNil(vc.currentPlateImageView)
-        XCTAssertNotNil(vc.currentShow3DButton)
-
-        try await loadPreview(vc: vc, url: small3MF)
-        assertFreshHUDHidden(vc: vc)
-        XCTAssertNotNil(vc.currentSceneView)
-
-        try await loadPreview(vc: vc, url: stl)
-        assertFreshHUDHidden(vc: vc)
-        XCTAssertNotNil(vc.currentSceneView)
-
-        try await loadPreview(vc: vc, url: gcode)
-        assertFreshHUDHidden(vc: vc)
-        XCTAssertNotNil(vc.currentSceneView)
     }
 
     func testHUD_togglePersistenceKeyboardHelpAndShow3D() async throws {
-        let large3MF = try makeLargePlate3MF()
-        let stl = try makeTinySTL()
-        defer {
-            try? FileManager.default.removeItem(at: large3MF)
-            try? FileManager.default.removeItem(at: stl)
+        try await withHarness { h in
+            let large3MF = try makeLargePlate3MF()
+            let stl = try makeTinySTL()
+            defer {
+                try? FileManager.default.removeItem(at: large3MF)
+                try? FileManager.default.removeItem(at: stl)
+            }
+
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: large3MF)
+
+            vc.infoBadgeButton?.performClick(nil)
+            XCTAssertTrue(vc.isHUDVisible)
+            XCTAssertEqual(vc.currentHUDView?.isHidden, false)
+            XCTAssertEqual(vc.infoBadgeButton?.isHidden, true)
+            XCTAssertTrue(h.userDefaults.bool(forKey: PreviewViewController.showsInfoHUDDefaultsKey))
+
+            let vc2 = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc2)
+            try await loadPreview(vc: vc2, url: stl)
+            XCTAssertTrue(vc2.isHUDVisible)
+            XCTAssertEqual(vc2.currentHUDView?.isHidden, false)
+
+            vc2.currentHUDView?.closeButtonForTesting.performClick(nil)
+            await waitUntil { !vc2.isHUDVisible && vc2.currentHUDView?.isHidden == true }
+            XCTAssertFalse(h.userDefaults.bool(forKey: PreviewViewController.showsInfoHUDDefaultsKey))
+            XCTAssertEqual(vc2.infoBadgeButton?.isHidden, false)
+
+            let iDown = h.keyEvent(characters: "i", keyCode: 34)
+            XCTAssertTrue(vc2.handleRootKeyDown(event: iDown))
+            XCTAssertTrue(vc2.isHUDVisible)
+            XCTAssertTrue(vc2.handleSceneKeyDown(event: iDown))
+            await waitUntil { !vc2.isHUDVisible && vc2.currentHUDView?.isHidden == true }
+
+            h.userDefaults.set(true, forKey: PreviewViewController.showsInfoHUDDefaultsKey)
+            let vc3 = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc3)
+            try await loadPreview(vc: vc3, url: large3MF)
+            XCTAssertTrue(vc3.isHUDVisible)
+
+            let enter = h.keyEvent(characters: "\r", keyCode: 36)
+            XCTAssertTrue(vc3.handleRootKeyDown(event: enter))
+            await waitUntil(timeout: 20) { vc3.currentSceneView != nil }
+            XCTAssertTrue(vc3.isHUDVisible)
+
+            let question = h.keyEvent(characters: "?", keyCode: 12)
+            XCTAssertTrue(vc3.handleRootKeyDown(event: question))
+            XCTAssertNotNil(vc3.currentHelpView)
+            let escape = h.keyEvent(characters: "\u{1B}", keyCode: 53)
+            XCTAssertTrue(vc3.handleRootKeyDown(event: escape))
+            XCTAssertNil(vc3.currentHelpView)
         }
-
-        let vc = PreviewViewController(userDefaults: userDefaults)
-        host(vc: vc)
-        try await loadPreview(vc: vc, url: large3MF)
-
-        vc.infoBadgeButton?.performClick(nil)
-        XCTAssertTrue(vc.isHUDVisible)
-        XCTAssertEqual(vc.currentHUDView?.isHidden, false)
-        XCTAssertEqual(vc.infoBadgeButton?.isHidden, true)
-        XCTAssertTrue(userDefaults.bool(forKey: PreviewViewController.showsInfoHUDDefaultsKey))
-
-        let vc2 = PreviewViewController(userDefaults: userDefaults)
-        host(vc: vc2)
-        try await loadPreview(vc: vc2, url: stl)
-        XCTAssertTrue(vc2.isHUDVisible)
-        XCTAssertEqual(vc2.currentHUDView?.isHidden, false)
-
-        vc2.currentHUDView?.closeButtonForTesting.performClick(nil)
-        await waitUntil { !vc2.isHUDVisible && vc2.currentHUDView?.isHidden == true }
-        XCTAssertFalse(userDefaults.bool(forKey: PreviewViewController.showsInfoHUDDefaultsKey))
-        XCTAssertEqual(vc2.infoBadgeButton?.isHidden, false)
-
-        let iDown = keyEvent(characters: "i", keyCode: 34)
-        XCTAssertTrue(vc2.handleRootKeyDown(event: iDown))
-        XCTAssertTrue(vc2.isHUDVisible)
-        XCTAssertTrue(vc2.handleSceneKeyDown(event: iDown))
-        await waitUntil { !vc2.isHUDVisible && vc2.currentHUDView?.isHidden == true }
-
-        userDefaults.set(true, forKey: PreviewViewController.showsInfoHUDDefaultsKey)
-        let vc3 = PreviewViewController(userDefaults: userDefaults)
-        host(vc: vc3)
-        try await loadPreview(vc: vc3, url: large3MF)
-        XCTAssertTrue(vc3.isHUDVisible)
-
-        let enter = keyEvent(characters: "\r", keyCode: 36)
-        XCTAssertTrue(vc3.handleRootKeyDown(event: enter))
-        await waitUntil(timeout: 20) { vc3.currentSceneView != nil }
-        XCTAssertTrue(vc3.isHUDVisible)
-
-        let question = keyEvent(characters: "?", keyCode: 12)
-        XCTAssertTrue(vc3.handleRootKeyDown(event: question))
-        XCTAssertNotNil(vc3.currentHelpView)
-        let escape = keyEvent(characters: "\u{1B}", keyCode: 53)
-        XCTAssertTrue(vc3.handleRootKeyDown(event: escape))
-        XCTAssertNil(vc3.currentHelpView)
     }
 
     func testHiddenHUD_hitTestPassThroughInTopLeft() async throws {
-        let small3MF = try makeSmall3MF()
-        defer { try? FileManager.default.removeItem(at: small3MF) }
+        try await withHarness { h in
+            let small3MF = try makeSmall3MF()
+            defer { try? FileManager.default.removeItem(at: small3MF) }
 
-        let vc = PreviewViewController(userDefaults: userDefaults)
-        host(vc: vc)
-        try await loadPreview(vc: vc, url: small3MF)
-        XCTAssertFalse(vc.isHUDVisible)
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: small3MF)
+            XCTAssertFalse(vc.isHUDVisible)
 
-        guard let hud = vc.currentHUDView else {
-            XCTFail("missing HUD")
-            return
+            guard let hud = vc.currentHUDView else {
+                XCTFail("missing HUD")
+                return
+            }
+            let topLeftInHUD = NSPoint(x: 8, y: hud.bounds.height - 8)
+            let hit = hud.hitTest(topLeftInHUD)
+            XCTAssertNil(hit)
         }
-        let topLeftInHUD = NSPoint(x: 8, y: hud.bounds.height - 8)
-        let hit = hud.hitTest(topLeftInHUD)
-        XCTAssertNil(hit)
     }
 
     func testDeferredBambuPlateInfo_fetchesPlate2WhenSwitchedHiddenThenHUDToggledOn() async throws {
-        let plate2WeightGrams = 42.5
-        let plate2PredictionSeconds = 3661
-        let plate2JSON = Data(
-            """
-            {"title":"Plate 2","weight":42.5,"prediction":3661,"printer_model_id":"Bambu Lab P1S"}
-            """.utf8
-        )
-        let parsedPlate2 = try XCTUnwrap(BambuPlateInfo.parse(plate2JSON))
-        XCTAssertEqual(parsedPlate2.totalFilamentGrams, plate2WeightGrams)
-        XCTAssertEqual(parsedPlate2.predictionSeconds, plate2PredictionSeconds)
+        try await withHarness { h in
+            let plate2WeightGrams = 42.5
+            let plate2PredictionSeconds = 3661
+            let plate2JSON = Data(
+                """
+                {"title":"Plate 2","weight":42.5,"prediction":3661,"printer_model_id":"Bambu Lab P1S"}
+                """.utf8
+            )
+            let parsedPlate2 = try XCTUnwrap(BambuPlateInfo.parse(plate2JSON))
+            XCTAssertEqual(parsedPlate2.totalFilamentGrams, plate2WeightGrams)
+            XCTAssertEqual(parsedPlate2.predictionSeconds, plate2PredictionSeconds)
 
-        let archiveURL = try makeTwoPlateLargeBambu3MF(plate2JSON: plate2JSON)
-        defer { try? FileManager.default.removeItem(at: archiveURL) }
-        let fileSize = try archiveURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        XCTAssertGreaterThanOrEqual(fileSize, 2 * 1024 * 1024)
+            let archiveURL = try makeTwoPlateLargeBambu3MF(plate2JSON: plate2JSON)
+            defer { try? FileManager.default.removeItem(at: archiveURL) }
+            let fileSize = try archiveURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            XCTAssertGreaterThanOrEqual(fileSize, 2 * 1024 * 1024)
 
-        let vc = PreviewViewController(userDefaults: userDefaults)
-        host(vc: vc)
-        try await loadPreview(vc: vc, url: archiveURL)
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: archiveURL)
 
-        XCTAssertFalse(vc.isHUDVisible)
-        XCTAssertEqual(vc.currentPlateLabel?.stringValue, "Plate 1 / 2")
+            XCTAssertFalse(vc.isHUDVisible)
+            XCTAssertEqual(vc.currentPlateLabel?.stringValue, "Plate 1 / 2")
 
-        let right = keyEvent(characters: "", keyCode: 124)
-        XCTAssertTrue(vc.handleRootKeyDown(event: right))
-        await waitUntil { vc.currentPlateLabel?.stringValue == "Plate 2 / 2" }
+            let right = h.keyEvent(characters: "", keyCode: 124)
+            XCTAssertTrue(vc.handleRootKeyDown(event: right))
+            await waitUntil { vc.currentPlateLabel?.stringValue == "Plate 2 / 2" }
 
-        vc.infoBadgeButton?.performClick(nil)
-        XCTAssertTrue(vc.isHUDVisible)
-        let expectedFilament = String(format: "%.1f g", plate2WeightGrams)
-        let printHours = plate2PredictionSeconds / 3600
-        let printMinutes = (plate2PredictionSeconds % 3600) / 60
-        let expectedPrintTime = printHours > 0 ? "\(printHours)h \(printMinutes)m" : "\(printMinutes)m"
+            vc.infoBadgeButton?.performClick(nil)
+            XCTAssertTrue(vc.isHUDVisible)
+            let expectedFilament = String(format: "%.1f g", plate2WeightGrams)
+            let expectedPrintTime = "\(plate2PredictionSeconds / 3600)h \((plate2PredictionSeconds % 3600) / 60)m"
 
-        await waitUntil(timeout: 10) {
-            guard let hud = vc.currentHUDView else { return false }
-            let text = self.recursiveTextFieldStrings(in: hud).joined(separator: "\n")
-            return text.contains(expectedFilament) && text.contains(expectedPrintTime)
+            await waitUntil(timeout: 10) {
+                guard let hud = vc.currentHUDView else { return false }
+                let text = self.recursiveTextFieldStrings(in: hud).joined(separator: "\n")
+                return text.contains(expectedFilament) && text.contains(expectedPrintTime)
+            }
+
+            guard let hud = vc.currentHUDView else {
+                XCTFail("missing HUD")
+                return
+            }
+            let hudText = recursiveTextFieldStrings(in: hud).joined(separator: "\n")
+            XCTAssertTrue(hudText.contains(expectedFilament))
+            XCTAssertTrue(hudText.contains(expectedPrintTime))
+
+            hud.closeButtonForTesting.performClick(nil)
+            XCTAssertNil(hud.hitTest(NSPoint(x: 8, y: 8)))
         }
-
-        guard let hud = vc.currentHUDView else {
-            XCTFail("missing HUD")
-            return
-        }
-        let hudText = recursiveTextFieldStrings(in: hud).joined(separator: "\n")
-        XCTAssertTrue(hudText.contains(expectedFilament))
-        XCTAssertTrue(hudText.contains(expectedPrintTime))
-
-        hud.closeButtonForTesting.performClick(nil)
-        XCTAssertNil(hud.hitTest(NSPoint(x: 8, y: 8)))
     }
 
     func testHUD_fitsNarrow240PreviewPane() async throws {
-        let stl = try makeTinySTL()
-        defer { try? FileManager.default.removeItem(at: stl) }
+        try await withHarness { h in
+            let stl = try makeTinySTL()
+            defer { try? FileManager.default.removeItem(at: stl) }
 
-        let vc = PreviewViewController(userDefaults: userDefaults)
-        resizeHost(to: NSSize(width: 240, height: 240))
-        host(vc: vc)
-        try await loadPreview(vc: vc, url: stl)
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.resize(to: NSSize(width: 240, height: 240))
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: stl)
 
-        vc.infoBadgeButton?.performClick(nil)
-        vc.view.layoutSubtreeIfNeeded()
+            vc.infoBadgeButton?.performClick(nil)
+            vc.view.layoutSubtreeIfNeeded()
 
-        guard let hud = vc.currentHUDView else {
-            XCTFail("missing HUD")
-            return
+            guard let hud = vc.currentHUDView else {
+                XCTFail("missing HUD")
+                return
+            }
+            let frameInView = hud.convert(hud.bounds, to: vc.view)
+            XCTAssertLessThanOrEqual(frameInView.width, 240.5)
+            XCTAssertGreaterThanOrEqual(frameInView.minX, 0)
+            XCTAssertLessThanOrEqual(frameInView.maxX, 240.5)
         }
-        let frameInView = hud.convert(hud.bounds, to: vc.view)
-        XCTAssertLessThanOrEqual(frameInView.width, 240.5)
-        XCTAssertGreaterThanOrEqual(frameInView.minX, 0)
-        XCTAssertLessThanOrEqual(frameInView.maxX, 240.5)
     }
 
     func testLocalizableXCStrings_containsHUDAccessibilityKeys() throws {
@@ -260,18 +292,6 @@ final class PreviewExtensionTests: XCTestCase {
 
     // MARK: - Host / load helpers
 
-    private func host(vc: PreviewViewController) {
-        hostWindow.contentView = vc.view
-        vc.view.frame = hostWindow.contentView!.bounds
-        vc.view.autoresizingMask = [.width, .height]
-        vc.view.layoutSubtreeIfNeeded()
-    }
-
-    private func resizeHost(to size: NSSize) {
-        hostWindow.setContentSize(size)
-        hostWindow.contentView?.layoutSubtreeIfNeeded()
-    }
-
     private func loadPreview(vc: PreviewViewController, url: URL) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             vc.preparePreviewOfFile(at: url) { error in
@@ -311,21 +331,6 @@ final class PreviewExtensionTests: XCTestCase {
             strings.append(contentsOf: recursiveTextFieldStrings(in: subview))
         }
         return strings
-    }
-
-    private func keyEvent(characters: String, keyCode: UInt16) -> NSEvent {
-        NSEvent.keyEvent(
-            with: .keyDown,
-            location: .zero,
-            modifierFlags: [],
-            timestamp: 0,
-            windowNumber: hostWindow.windowNumber,
-            context: nil,
-            characters: characters,
-            charactersIgnoringModifiers: characters,
-            isARepeat: false,
-            keyCode: keyCode
-        )!
     }
 
     // MARK: - Fixtures
