@@ -26,7 +26,7 @@ let package = Package(
             name: "ThreeMFCoreTests",
             dependencies: ["ThreeMFCore"],
             path: "Tests",
-            exclude: ["CLITests.swift"]
+            exclude: ["CLITests.swift", "PreviewExtensionTests.swift"]
         ),
     ]
 )

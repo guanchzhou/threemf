@@ -139,14 +139,18 @@ public struct MeshData: Sendable {
     /// over `boundingBox` and `volume` accessed separately. Use this when both are
     /// needed in the same UI pass.
     public func statistics() -> (boundingBox: BoundingBox, volume: Float) {
-        guard let first = vertices.first else {
+        guard let first = vertices.first(where: { coordFinite($0) }) else {
             return (BoundingBox(min: .zero, max: .zero), 0)
         }
         var lo = first
         var hi = first
-        for v in vertices.dropFirst() {
+        for v in vertices.dropFirst() where coordFinite(v) {
             lo = simd_min(lo, v)
             hi = simd_max(hi, v)
+        }
+        let dims = hi - lo
+        guard dims.x.isFinite, dims.y.isFinite, dims.z.isFinite else {
+            return (BoundingBox(min: .zero, max: .zero), 0)
         }
 
         var sixV: Float = 0
@@ -156,9 +160,20 @@ public struct MeshData: Sendable {
             let i1 = Int(indices[t * 3 + 1])
             let i2 = Int(indices[t * 3 + 2])
             guard i0 < vertices.count, i1 < vertices.count, i2 < vertices.count else { continue }
-            sixV += simd_dot(vertices[i0], simd_cross(vertices[i1], vertices[i2]))
+            let v0 = vertices[i0]
+            let v1 = vertices[i1]
+            let v2 = vertices[i2]
+            guard coordFinite(v0), coordFinite(v1), coordFinite(v2) else { continue }
+            sixV += simd_dot(v0, simd_cross(v1, v2))
         }
-        return (BoundingBox(min: lo, max: hi), abs(sixV) / 6)
+        let volume = abs(sixV) / 6
+        let safeVolume = volume.isFinite ? volume : 0
+        return (BoundingBox(min: lo, max: hi), safeVolume)
+    }
+
+    @inline(__always)
+    private func coordFinite(_ v: simd_float3) -> Bool {
+        v.x.isFinite && v.y.isFinite && v.z.isFinite
     }
 
     /// Axis-aligned bounding box of `vertices` in mesh-space units. O(N).
@@ -189,29 +204,54 @@ public struct MeshData: Sendable {
         let hasNormals = (normals?.isEmpty == false)
         let hasMats = !triangleMaterials.isEmpty
 
-        var remap = [UInt32: UInt32](minimumCapacity: vertices.count)
+        var matchCount = 0
+        for t in 0 ..< triCount where t < trianglePlates.count && trianglePlates[t] == plateIndex {
+            matchCount += 1
+        }
+
+        var remap = [UInt32](repeating: .max, count: vertices.count)
         var newVertices: [simd_float3] = []
+        newVertices.reserveCapacity(min(vertices.count, matchCount * 3))
         var newNormals: [simd_float3] = []
+        if hasNormals {
+            newNormals.reserveCapacity(min(vertices.count, matchCount * 3))
+        }
         var newIndices: [UInt32] = []
+        newIndices.reserveCapacity(matchCount * 3)
         var newTriMats: [Int] = []
+        if hasMats {
+            newTriMats.reserveCapacity(matchCount)
+        }
 
         for t in 0 ..< triCount where t < trianglePlates.count && trianglePlates[t] == plateIndex {
-            for k in 0 ..< 3 {
-                let old = indices[t * 3 + k]
+            let base = t * 3
+            let i0 = indices[base]
+            let i1 = indices[base + 1]
+            let i2 = indices[base + 2]
+            guard Int(i0) < vertices.count, Int(i1) < vertices.count, Int(i2) < vertices.count else {
+                continue
+            }
+            var triRemapped: [UInt32] = []
+            triRemapped.reserveCapacity(3)
+            for old in [i0, i1, i2] {
                 let mapped: UInt32
-                if let existing = remap[old] {
-                    mapped = existing
+                let slot = Int(old)
+                if remap[slot] != .max {
+                    mapped = remap[slot]
                 } else {
-                    guard Int(old) < vertices.count else { continue }
                     mapped = UInt32(newVertices.count)
-                    remap[old] = mapped
-                    newVertices.append(vertices[Int(old)])
-                    if hasNormals, Int(old) < normals!.count {
-                        newNormals.append(normals![Int(old)])
+                    remap[slot] = mapped
+                    newVertices.append(vertices[slot])
+                    if hasNormals, slot < normals!.count {
+                        newNormals.append(normals![slot])
                     }
                 }
-                newIndices.append(mapped)
+                triRemapped.append(mapped)
             }
+            guard triRemapped.count == 3 else { continue }
+            newIndices.append(triRemapped[0])
+            newIndices.append(triRemapped[1])
+            newIndices.append(triRemapped[2])
             if hasMats, t < triangleMaterials.count {
                 newTriMats.append(triangleMaterials[t])
             }
@@ -340,20 +380,31 @@ public struct MeshData: Sendable {
         // would produce wrong normals. Bail before it runs.
         try cancellation?.check()
 
-        // Reduce: sum each chunk's partial buffer into a single accumulator.
-        var accum = [simd_float3](repeating: .zero, count: count)
-        for chunkIdx in 0 ..< chunks {
-            try cancellation?.check()
-            let base = flatBase.advanced(by: chunkIdx * count)
-            for i in 0 ..< count {
-                accum[i] += base[i]
+        let vPerChunk = (count + chunks - 1) / chunks
+        normals = [simd_float3](unsafeUninitializedCapacity: count) { outBuffer, initializedCount in
+            guard let outBase = outBuffer.baseAddress else {
+                initializedCount = 0
+                return
             }
-        }
-
-        normals = accum.map { n in
-            let len = simd_length(n)
-            guard len > 0 else { return simd_float3(0, 1, 0) }
-            return n / len
+            nonisolated(unsafe) let dst = outBase
+            DispatchQueue.concurrentPerform(iterations: chunks) { chunkIdx in
+                let vStart = chunkIdx * vPerChunk
+                let vEnd = min(count, vStart + vPerChunk)
+                guard vStart < vEnd else { return }
+                for i in vStart ..< vEnd {
+                    var n = simd_float3.zero
+                    for c in 0 ..< chunks {
+                        n += flatBase[c * count + i]
+                    }
+                    let len = simd_length(n)
+                    if len > 0, len.isFinite, n.x.isFinite, n.y.isFinite, n.z.isFinite {
+                        dst[i] = n / len
+                    } else {
+                        dst[i] = simd_float3(0, 1, 0)
+                    }
+                }
+            }
+            initializedCount = count
         }
         progress?(1.0)
     }
@@ -384,11 +435,17 @@ public struct MeshData: Sendable {
             }
         }
 
-        progress?(1.0)
-        return accum.map { n in
+        for i in 0 ..< count {
+            let n = accum[i]
             let len = simd_length(n)
-            guard len > 0 else { return simd_float3(0, 1, 0) }
-            return n / len
+            if len > 0, len.isFinite, n.x.isFinite, n.y.isFinite, n.z.isFinite {
+                accum[i] = n / len
+            } else {
+                accum[i] = simd_float3(0, 1, 0)
+            }
         }
+
+        progress?(1.0)
+        return accum
     }
 }

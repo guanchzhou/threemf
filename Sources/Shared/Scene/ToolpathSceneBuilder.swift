@@ -19,6 +19,16 @@ public enum ToolpathSceneBuilder {
     }
 
     private static let layerNodePrefix = "layer-"
+    private static let layerCountMetaPrefix = "toolpath-meta-"
+    static let maxSceneLayerNodes = 2048
+
+    private static func makeLineMaterial() -> SCNMaterial {
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.diffuse.contents = NSColor.white
+        material.isDoubleSided = true
+        return material
+    }
 
     public static func buildScene(
         from toolpath: ToolpathData,
@@ -28,6 +38,7 @@ public enum ToolpathSceneBuilder {
         let scene = SCNScene()
         let modelNode = SCNNode()
         modelNode.name = "toolpath"
+        attachLayerCountMetadata(to: modelNode, layerCount: toolpath.layerCount)
 
         addLayerNodes(to: modelNode, toolpath: toolpath, colorMode: colorMode)
         if let range = visibleLayers {
@@ -42,17 +53,27 @@ public enum ToolpathSceneBuilder {
         let bbox = toolpath.boundingBox
         let lo = bbox.min
         let hi = bbox.max
-        let center = SCNVector3((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2)
-        modelNode.pivot = SCNMatrix4MakeTranslation(center.x, center.y, center.z)
-        let dims = hi - lo
-        let maxDim = max(dims.x, max(dims.y, dims.z))
-        let normalizeScale: Float = maxDim > 0 ? 2.0 / maxDim : 1.0
-        modelNode.scale = SCNVector3(normalizeScale, normalizeScale, normalizeScale)
+        let loD = simd_double3(lo)
+        let hiD = simd_double3(hi)
+        let centerD = (loD + hiD) * 0.5
+        modelNode.pivot = SCNMatrix4MakeTranslation(
+            CGFloat(centerD.x),
+            CGFloat(centerD.y),
+            CGFloat(centerD.z)
+        )
+        let dimsD = hiD - loD
+        let maxDimD = max(dimsD.x, max(dimsD.y, dimsD.z))
+        let scaleD = (maxDimD >= 1e-6 && maxDimD.isFinite) ? (2.0 / maxDimD) : 1.0
+        modelNode.scale = SCNVector3(CGFloat(scaleD), CGFloat(scaleD), CGFloat(scaleD))
 
         // Camera (3/4 view, matching SceneBuilder.buildScene defaults) with the same
         // silhouette-fitted distance so framing is consistent across mesh and toolpath.
         // After -90° X rotation, toolpath Z-up maps to world Y and toolpath Y maps to world Z.
-        let halfExtents = simd_float3(dims.x, dims.z, dims.y) * (0.5 * normalizeScale)
+        let halfExtents = simd_float3(
+            Float(dimsD.x * 0.5 * scaleD),
+            Float(dimsD.z * 0.5 * scaleD),
+            Float(dimsD.y * 0.5 * scaleD)
+        )
         let cameraNode = SCNNode()
         cameraNode.name = "camera"
         cameraNode.camera = SCNCamera()
@@ -85,21 +106,62 @@ public enum ToolpathSceneBuilder {
         from toolpath: ToolpathData,
         colorMode: ColorMode = .layerRainbow
     ) -> SCNScene {
-        let scene = buildScene(from: toolpath, colorMode: colorMode)
-        if let cam = scene.rootNode.childNode(withName: "camera", recursively: true) {
-            let bbox = toolpath.boundingBox
-            let dims = bbox.max - bbox.min
-            let maxDim = max(dims.x, max(dims.y, dims.z))
-            let normalizeScale: Float = maxDim > 0 ? 2.0 / maxDim : 1.0
-            let halfExtents = simd_float3(dims.x, dims.z, dims.y) * (0.5 * normalizeScale)
-            cam.position = SceneBuilder.fittedCameraPosition(
-                halfExtents: halfExtents,
-                direction: simd_float3(0, 1, 0.001),
-                fovDegrees: 45,
-                fill: 0.9
+        let scene = SCNScene()
+        let modelNode = SCNNode(
+            geometry: makeGeometry(
+                toolpath: toolpath,
+                colorMode: colorMode,
+                visibleLayers: nil
             )
-            cam.look(at: SCNVector3(0, 0, 0))
-        }
+        )
+        modelNode.name = "toolpath"
+
+        modelNode.eulerAngles.x = -.pi / 2
+        scene.rootNode.addChildNode(modelNode)
+
+        let bbox = toolpath.boundingBox
+        let lo = bbox.min
+        let hi = bbox.max
+        let loD = simd_double3(lo)
+        let hiD = simd_double3(hi)
+        let centerD = (loD + hiD) * 0.5
+        modelNode.pivot = SCNMatrix4MakeTranslation(
+            CGFloat(centerD.x),
+            CGFloat(centerD.y),
+            CGFloat(centerD.z)
+        )
+        let dimsD = hiD - loD
+        let maxDimD = max(dimsD.x, max(dimsD.y, dimsD.z))
+        let scaleD = (maxDimD >= 1e-6 && maxDimD.isFinite) ? (2.0 / maxDimD) : 1.0
+        modelNode.scale = SCNVector3(CGFloat(scaleD), CGFloat(scaleD), CGFloat(scaleD))
+
+        let halfExtents = simd_float3(
+            Float(dimsD.x * 0.5 * scaleD),
+            Float(dimsD.z * 0.5 * scaleD),
+            Float(dimsD.y * 0.5 * scaleD)
+        )
+        let cameraNode = SCNNode()
+        cameraNode.name = "camera"
+        cameraNode.camera = SCNCamera()
+        cameraNode.camera?.automaticallyAdjustsZRange = true
+        cameraNode.camera?.projectionDirection = .vertical
+        cameraNode.camera?.fieldOfView = 45
+        cameraNode.position = SceneBuilder.fittedCameraPosition(
+            halfExtents: halfExtents,
+            direction: simd_float3(0, 1, 0.001),
+            fovDegrees: 45,
+            fill: 0.9
+        )
+        cameraNode.look(at: SCNVector3(0, 0, 0))
+        scene.rootNode.addChildNode(cameraNode)
+
+        let ambient = SCNNode()
+        ambient.light = SCNLight()
+        ambient.light?.type = .ambient
+        ambient.light?.intensity = 600
+        scene.rootNode.addChildNode(ambient)
+
+        scene.background.contents = NSColor.windowBackgroundColor
         return scene
     }
 
@@ -111,9 +173,14 @@ public enum ToolpathSceneBuilder {
     /// Shows layers whose `layerIndex` lies inside `range` (e.g. `layer ... layer` for
     /// single-layer isolation or `0 ... layer` for cumulative scrubbing).
     public static func setVisibleLayers(range: ClosedRange<Int>, on modelNode: SCNNode) {
-        for child in modelNode.childNodes {
-            guard let idx = layerIndex(from: child) else { continue }
-            child.isHidden = !range.contains(idx)
+        let layerCount = layerCount(from: modelNode) ?? 1
+        let buckets = bucketChildNodes(on: modelNode)
+        for (bucket, child) in buckets.enumerated() {
+            let layerRange = bucketLayerRange(bucket: bucket, layerCount: layerCount)
+            let shouldHide = layerRange.upperBound < range.lowerBound || layerRange.lowerBound > range.upperBound
+            if child.isHidden != shouldHide {
+                child.isHidden = shouldHide
+            }
         }
     }
 
@@ -125,21 +192,68 @@ public enum ToolpathSceneBuilder {
     ) {
         let layerCount = max(1, toolpath.layerCount)
         let (minFeed, maxFeed) = feedrateBounds(toolpath.segments, for: colorMode)
-        let grouped = segmentsByLayer(toolpath.segments)
+        let grouped = segmentsByBucket(toolpath.segments, layerCount: layerCount)
+        let material = makeLineMaterial()
         for child in modelNode.childNodes {
-            guard let idx = layerIndex(from: child) else { continue }
-            let segs = grouped[idx] ?? []
+            guard let bucket = bucketIndex(from: child), bucket < grouped.count else { continue }
             child.geometry = makeGeometry(
-                segments: segs,
+                segments: grouped[bucket],
                 colorMode: colorMode,
                 layerCount: layerCount,
                 minFeed: minFeed,
-                maxFeed: maxFeed
+                maxFeed: maxFeed,
+                lineMaterial: material
             )
         }
     }
 
     // MARK: - Internals
+
+    private static func attachLayerCountMetadata(to modelNode: SCNNode, layerCount: Int) {
+        let meta = SCNNode()
+        meta.name = "\(layerCountMetaPrefix)\(layerCount)"
+        meta.isHidden = true
+        modelNode.addChildNode(meta)
+    }
+
+    private static func layerCount(from modelNode: SCNNode) -> Int? {
+        for child in modelNode.childNodes {
+            guard let name = child.name, name.hasPrefix(layerCountMetaPrefix) else { continue }
+            return Int(name.dropFirst(layerCountMetaPrefix.count))
+        }
+        return nil
+    }
+
+    private static func bucketIndex(for layerIndex: Int, layerCount: Int) -> Int {
+        let lc = max(1, layerCount)
+        if lc <= maxSceneLayerNodes {
+            return max(0, layerIndex)
+        }
+        let scaled = Int(Int64(max(0, layerIndex)) * Int64(maxSceneLayerNodes) / Int64(lc))
+        return min(maxSceneLayerNodes - 1, scaled)
+    }
+
+    private static func bucketLayerRange(bucket: Int, layerCount: Int) -> ClosedRange<Int> {
+        let lc = max(1, layerCount)
+        if lc <= maxSceneLayerNodes {
+            return bucket ... bucket
+        }
+        let buckets = maxSceneLayerNodes
+        let lower = (bucket * lc + buckets - 1) / buckets
+        let upper = bucket == buckets - 1 ? lc - 1 : ((bucket + 1) * lc) / buckets - 1
+        return lower ... max(lower, upper)
+    }
+
+    private static func bucketChildNodes(on modelNode: SCNNode) -> [SCNNode] {
+        var nodes = [(Int, SCNNode)]()
+        nodes.reserveCapacity(modelNode.childNodes.count)
+        for child in modelNode.childNodes {
+            guard let idx = bucketIndex(from: child) else { continue }
+            nodes.append((idx, child))
+        }
+        nodes.sort { $0.0 < $1.0 }
+        return nodes.map(\.1)
+    }
 
     /// Builds just the line-primitive geometry. Public for callers that want a single
     /// combined geometry (e.g. tests). Interactive preview uses per-layer nodes instead.
@@ -154,12 +268,14 @@ public enum ToolpathSceneBuilder {
             toolpath.segments
         }
         let (minFeed, maxFeed) = feedrateBounds(filtered, for: colorMode)
+        let material = makeLineMaterial()
         return makeGeometry(
             segments: filtered,
             colorMode: colorMode,
             layerCount: max(1, toolpath.layerCount),
             minFeed: minFeed,
-            maxFeed: maxFeed
+            maxFeed: maxFeed,
+            lineMaterial: material
         )
     }
 
@@ -170,27 +286,40 @@ public enum ToolpathSceneBuilder {
     ) {
         let layerCount = max(1, toolpath.layerCount)
         let (minFeed, maxFeed) = feedrateBounds(toolpath.segments, for: colorMode)
-        let grouped = segmentsByLayer(toolpath.segments)
-        for layerIndex in grouped.keys.sorted() {
-            let segs = grouped[layerIndex] ?? []
+        let grouped = segmentsByBucket(toolpath.segments, layerCount: layerCount)
+        let bucketCount = min(maxSceneLayerNodes, max(1, layerCount))
+        let material = makeLineMaterial()
+        for bucket in 0 ..< bucketCount where !grouped[bucket].isEmpty {
             let child = SCNNode(
                 geometry: makeGeometry(
-                    segments: segs,
+                    segments: grouped[bucket],
                     colorMode: colorMode,
                     layerCount: layerCount,
                     minFeed: minFeed,
-                    maxFeed: maxFeed
+                    maxFeed: maxFeed,
+                    lineMaterial: material
                 )
             )
-            child.name = layerNodeName(for: layerIndex)
+            child.name = layerNodeName(for: bucket)
             modelNode.addChildNode(child)
         }
     }
 
-    private static func segmentsByLayer(_ segments: [ToolpathSegment]) -> [Int: [ToolpathSegment]] {
-        var grouped: [Int: [ToolpathSegment]] = [:]
+    private static func segmentsByBucket(
+        _ segments: [ToolpathSegment],
+        layerCount: Int
+    ) -> [[ToolpathSegment]] {
+        let bucketCount = min(maxSceneLayerNodes, max(1, layerCount))
+        var grouped = [[ToolpathSegment]]()
+        grouped.reserveCapacity(bucketCount)
+        for _ in 0 ..< bucketCount {
+            grouped.append([])
+        }
         for seg in segments {
-            grouped[seg.layerIndex, default: []].append(seg)
+            let b = bucketIndex(for: seg.layerIndex, layerCount: layerCount)
+            if b < grouped.count {
+                grouped[b].append(seg)
+            }
         }
         return grouped
     }
@@ -225,7 +354,7 @@ public enum ToolpathSceneBuilder {
         "\(layerNodePrefix)\(index)"
     }
 
-    private static func layerIndex(from node: SCNNode) -> Int? {
+    private static func bucketIndex(from node: SCNNode) -> Int? {
         guard let name = node.name, name.hasPrefix(layerNodePrefix) else { return nil }
         return Int(name.dropFirst(layerNodePrefix.count))
     }
@@ -235,7 +364,8 @@ public enum ToolpathSceneBuilder {
         colorMode: ColorMode,
         layerCount: Int,
         minFeed: Float,
-        maxFeed: Float
+        maxFeed: Float,
+        lineMaterial: SCNMaterial
     ) -> SCNGeometry {
         var verts: [simd_float3] = []
         verts.reserveCapacity(segments.count * 2)
@@ -287,11 +417,7 @@ public enum ToolpathSceneBuilder {
 
         let element = SCNGeometryElement(indices: indices, primitiveType: .line)
         let geometry = SCNGeometry(sources: [vertSource, colorSource], elements: [element])
-        let material = SCNMaterial()
-        material.lightingModel = .constant
-        material.diffuse.contents = NSColor.white
-        material.isDoubleSided = true
-        geometry.firstMaterial = material
+        geometry.firstMaterial = lineMaterial
         return geometry
     }
 

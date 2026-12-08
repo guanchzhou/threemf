@@ -2,10 +2,28 @@
   "sourceLanguage" : "en",
   "version" : "1.0",
   "strings" : {
+    "All ≤" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "All ≤" } }
+      }
+    },
     "Bounds" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Bounds" } }
+      }
+    },
+    "Camera presets (top/bottom/front/back/left/right)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Camera presets (top/bottom/front/back/left/right)" } }
+      }
+    },
+    "Color Mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Color Mode" } }
       }
     },
     "Created" : {
@@ -14,10 +32,28 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Created" } }
       }
     },
+    "Cycle G-code color mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Cycle G-code color mode" } }
+      }
+    },
+    "Cycle plates (Bambu 3MF)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Cycle plates (Bambu 3MF)" } }
+      }
+    },
     "Designer" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Designer" } }
+      }
+    },
+    "Extruded" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Extruded" } }
       }
     },
     "Failed to load 3D — %@" : {
@@ -30,6 +66,18 @@
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Failed to load mesh: %@" } }
+      }
+    },
+    "Feedrate heatmap" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Feedrate heatmap" } }
+      }
+    },
+    "Filament" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Filament" } }
       }
     },
     "File" : {
@@ -50,10 +98,76 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Keyboard shortcuts" } }
       }
     },
+    "Layer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Layer" } }
+      }
+    },
+    "Layer %d / %d" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Layer %d / %d" } }
+      }
+    },
+    "Layer rainbow" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Layer rainbow" } }
+      }
+    },
+    "Layers" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Layers" } }
+      }
+    },
+    "Load 3D mesh (from plate thumbnail)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Load 3D mesh (from plate thumbnail)" } }
+      }
+    },
+    "Load interactive 3D model (Return)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Load interactive 3D model (Return)" } }
+      }
+    },
     "Loading 3D… %d%%" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Loading 3D… %d%%" } }
+      }
+    },
+    "Materials" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Materials" } }
+      }
+    },
+    "Model info" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Model info" } }
+      }
+    },
+    "Next plate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Next plate" } }
+      }
+    },
+    "Orthographic / perspective camera" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Orthographic / perspective camera" } }
+      }
+    },
+    "Plate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Plate" } }
       }
     },
     "Plate %d / %d" : {
@@ -62,10 +176,76 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Plate %d / %d" } }
       }
     },
+    "Play/pause G-code animation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Play/pause G-code animation" } }
+      }
+    },
+    "Previous plate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Previous plate" } }
+      }
+    },
+    "Print Time" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Print Time" } }
+      }
+    },
+    "Print-bed grid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Print-bed grid" } }
+      }
+    },
+    "Printer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Printer" } }
+      }
+    },
+    "Reset camera view" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Reset camera view" } }
+      }
+    },
+    "Segments" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Segments" } }
+      }
+    },
     "Show 3D" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Show 3D" } }
+      }
+    },
+    "Show info" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Show info" } }
+      }
+    },
+    "Show this help" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Show this help" } }
+      }
+    },
+    "Single" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Single" } }
+      }
+    },
+    "Single-layer / cumulative G-code view" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Single-layer / cumulative G-code view" } }
       }
     },
     "Slicer" : {
@@ -74,16 +254,52 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Slicer" } }
       }
     },
+    "Step G-code layers" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Step G-code layers" } }
+      }
+    },
     "Title" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Title" } }
       }
     },
+    "Toggle info HUD" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Toggle info HUD" } }
+      }
+    },
+    "Toggle single-layer vs cumulative view (L)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Toggle single-layer vs cumulative view (L)" } }
+      }
+    },
+    "Travel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Travel" } }
+      }
+    },
+    "Travel vs extrusion" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Travel vs extrusion" } }
+      }
+    },
     "Triangles" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Triangles" } }
+      }
+    },
+    "Uniform" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Uniform" } }
       }
     },
     "Unsupported file format" : {
@@ -104,88 +320,16 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Volume" } }
       }
     },
-    "Printer" : {
+    "Wireframe view" : {
       "extractionState" : "manual",
       "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Printer" } }
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Wireframe view" } }
       }
     },
-    "Filament" : {
+    "XYZ axis gizmo" : {
       "extractionState" : "manual",
       "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Filament" } }
-      }
-    },
-    "Print Time" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Print Time" } }
-      }
-    },
-    "Materials" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Materials" } }
-      }
-    },
-    "Layer %d / %d" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Layer %d / %d" } }
-      }
-    },
-    "Layers" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Layers" } }
-      }
-    },
-    "Segments" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Segments" } }
-      }
-    },
-    "Extruded" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Extruded" } }
-      }
-    },
-    "Travel" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Travel" } }
-      }
-    },
-    "Color Mode" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Color Mode" } }
-      }
-    },
-    "Layer rainbow" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Layer rainbow" } }
-      }
-    },
-    "Travel vs extrusion" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Travel vs extrusion" } }
-      }
-    },
-    "Feedrate heatmap" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Feedrate heatmap" } }
-      }
-    },
-    "Uniform" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Uniform" } }
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "XYZ axis gizmo" } }
       }
     }
   }

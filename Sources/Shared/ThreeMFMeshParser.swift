@@ -128,7 +128,8 @@ public enum ThreeMFMeshParser {
             }
             try budget?.consume(chunk.count)
             data.append(chunk)
-            progress?(Float(data.count) / Float(totalSize))
+            let fraction = Float(data.count) / Float(totalSize)
+            progress?(min(1.0, max(0.0, fraction)))
         }
         return data
     }
@@ -138,10 +139,18 @@ public enum ThreeMFMeshParser {
     private static func readEntryIfPresent(
         _ archive: ThreeMFArchive,
         path: String,
-        limits: ResourceLimits
+        limits: ResourceLimits,
+        budget: ExtractionBudget? = nil,
+        cancellation: ParseCancellation? = nil
     ) -> Data? {
         guard let entry = archive.entry(path) else { return nil }
-        return try? extractCapped(archive, entry: entry, cap: limits.maxMetadataSidecarBytes)
+        return try? extractCapped(
+            archive,
+            entry: entry,
+            cap: limits.maxMetadataSidecarBytes,
+            budget: budget,
+            cancellation: cancellation
+        )
     }
 
     /// Root model paths to try in order: the `_rels/.rels` 3D-model relationship target when
@@ -195,7 +204,7 @@ public enum ThreeMFMeshParser {
         cancellation: ParseCancellation? = nil
     ) throws -> ThreeMFMetadata? {
         try cancellation?.check()
-        let archive = try ThreeMFArchive(url: fileURL)
+        let archive = try ThreeMFArchive(url: fileURL, cancellation: cancellation)
         for path in rootModelCandidates(archive, cancellation: cancellation) {
             try cancellation?.check()
             guard let entry = archive.entry(path) else { continue }
@@ -504,9 +513,19 @@ public enum ThreeMFMeshParser {
                     }
                     let slots = (0 ..< batch.count).map { _ in ParallelScanSlot() }
                     let batchSnapshot = batch
+                    let scanBudget = OSAllocatedUnfairLock(
+                        initialState: (vertices: remainingScanVertices, triangles: remainingScanTriangles)
+                    )
+                    let workerShare = scanBudget.withLock { state in
+                        let count = max(batchSnapshot.count, 1)
+                        return (
+                            max(1, state.vertices / count),
+                            max(1, state.triangles / count)
+                        )
+                    }
                     var perWorkerLimits = limits
-                    perWorkerLimits.maxVertices = remainingScanVertices
-                    perWorkerLimits.maxTriangles = remainingScanTriangles
+                    perWorkerLimits.maxVertices = workerShare.0
+                    perWorkerLimits.maxTriangles = workerShare.1
                     let workerLimits = perWorkerLimits
                     let completedInBatch = OSAllocatedUnfairLock(initialState: 0)
                     let baseCompleted = processedComponents
@@ -590,9 +609,21 @@ public enum ThreeMFMeshParser {
         // Bambu/Orca color + plate layout lives outside the model XML, in the Metadata
         // config files. Tolerant: absent or malformed → empty config, no effect.
         let bambuConfig = BambuModelConfig.parse(
-            modelSettings: readEntryIfPresent(archive, path: "Metadata/model_settings.config", limits: limits),
+            modelSettings: readEntryIfPresent(
+                archive,
+                path: "Metadata/model_settings.config",
+                limits: limits,
+                budget: extractionBudget,
+                cancellation: cancellation
+            ),
             projectSettings: decodesColors
-                ? readEntryIfPresent(archive, path: "Metadata/project_settings.config", limits: limits)
+                ? readEntryIfPresent(
+                    archive,
+                    path: "Metadata/project_settings.config",
+                    limits: limits,
+                    budget: extractionBudget,
+                    cancellation: cancellation
+                )
                 : nil
         )
         let bambuColor = bambuConfig.hasColorAssignment
@@ -646,17 +677,16 @@ public enum ThreeMFMeshParser {
                         continue
                     }
 
-                    let baseOffset = UInt32(allVertices.count)
+                    let savedVertexCount = allVertices.count
+                    let baseOffset = UInt32(savedVertexCount)
                     let transform = emission.transform
+                    let identity = transform == [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
 
-                    if transform == [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0] {
-                        // Identity transform — skip per-vertex math
+                    if identity {
                         allVertices.append(contentsOf: mesh.vertices)
                     } else {
                         guard transform.allSatisfy(\.isFinite) else { continue }
                         let m = transform
-                        var transformed: [simd_float3] = []
-                        transformed.reserveCapacity(mesh.vertices.count)
                         var allFinite = true
                         for v in mesh.vertices {
                             let x = (m[0] * v.x) + (m[3] * v.y) + (m[6] * v.z) + m[9]
@@ -666,70 +696,69 @@ public enum ThreeMFMeshParser {
                                 allFinite = false
                                 break
                             }
-                            transformed.append(simd_float3(x, y, z))
+                            allVertices.append(simd_float3(x, y, z))
                         }
-                        guard allFinite else { continue }
-                        allVertices.append(contentsOf: transformed)
+                        if !allFinite {
+                            allVertices.removeSubrange(savedVertexCount...)
+                            continue
+                        }
                     }
-                    allIndices.reserveCapacity(allIndices.count + mesh.indices.count)
+
                     let triBase = allIndices.count / 3
-                    let localVCount = UInt32(mesh.vertices.count)
-                    for idx in mesh.indices {
-                        if idx < localVCount {
-                            let (offsetIdx, overflow) = idx.addingReportingOverflow(baseOffset)
-                            allIndices.append(overflow ? UInt32.max : offsetIdx)
-                        } else {
-                            allIndices.append(UInt32.max)
-                        }
+                    let objVertCount = mesh.vertices.count
+                    let baseMatIdx = bambuObjMaterial[item.objectId]
+                        ?? bambuObjMaterial[emission.meshObjectId]
+                        ?? -1
+                    let plateIdx = bambuObjPlate[item.objectId]
+                        ?? bambuObjPlate[emission.meshObjectId]
+                        ?? -1
+                    let paint = objectPaintStates[emission.meshObjectId]
+                    if bambuColor || !mesh.triangleMaterials.isEmpty, allTriangleMats.count < triBase {
+                        allTriangleMats.append(contentsOf: repeatElement(-1, count: triBase - allTriangleMats.count))
                     }
-                    let triCountThisItem = mesh.indices.count / 3
-                    // Color: Bambu assigns one material per object (via extruder); otherwise
-                    // fall back to the mesh's own core-spec per-triangle materials.
-                    if bambuColor {
-                        // Base color = object's extruder; per-triangle paint overrides it.
-                        let baseMatIdx = bambuObjMaterial[item.objectId]
-                            ?? bambuObjMaterial[emission.meshObjectId]
-                            ?? -1
-                        if allTriangleMats.count < triBase {
-                            allTriangleMats.append(contentsOf: repeatElement(
-                                -1,
-                                count: triBase - allTriangleMats.count
-                            ))
-                        }
-                        let paint = objectPaintStates[emission.meshObjectId]
-                        if let paint, paint.count == triCountThisItem {
-                            for state in paint {
-                                // state is a 1-based extruder; palette index = state - 1.
+                    if bambuHasPlates, allTrianglePlates.count < triBase {
+                        allTrianglePlates.append(contentsOf: repeatElement(
+                            -1,
+                            count: triBase - allTrianglePlates.count
+                        ))
+                    }
+
+                    for t in stride(from: 0, to: mesh.indices.count, by: 3) {
+                        let i0 = Int(mesh.indices[t])
+                        let i1 = Int(mesh.indices[t + 1])
+                        let i2 = Int(mesh.indices[t + 2])
+                        guard
+                            i0 >= 0, i1 >= 0, i2 >= 0,
+                            i0 < objVertCount, i1 < objVertCount, i2 < objVertCount,
+                            let g0 = UInt32(exactly: i0),
+                            let g1 = UInt32(exactly: i1),
+                            let g2 = UInt32(exactly: i2)
+                        else { continue }
+                        let (a, oa) = g0.addingReportingOverflow(baseOffset)
+                        let (b, ob) = g1.addingReportingOverflow(baseOffset)
+                        let (c, oc) = g2.addingReportingOverflow(baseOffset)
+                        guard !oa, !ob, !oc else { continue }
+                        allIndices.append(a)
+                        allIndices.append(b)
+                        allIndices.append(c)
+
+                        let srcTri = t / 3
+                        if bambuColor {
+                            var mat = baseMatIdx
+                            if let paint, srcTri < paint.count {
+                                let state = paint[srcTri]
                                 if state >= 1, state - 1 < bambuPaletteCount {
-                                    allTriangleMats.append(state - 1)
-                                } else {
-                                    allTriangleMats.append(baseMatIdx)
+                                    mat = state - 1
                                 }
                             }
-                        } else {
-                            allTriangleMats.append(contentsOf: repeatElement(baseMatIdx, count: triCountThisItem))
+                            allTriangleMats.append(mat)
+                        } else if !mesh.triangleMaterials.isEmpty {
+                            let mat = srcTri < mesh.triangleMaterials.count ? mesh.triangleMaterials[srcTri] : -1
+                            allTriangleMats.append(mat)
                         }
-                    } else if !mesh.triangleMaterials.isEmpty {
-                        if allTriangleMats.count < triBase {
-                            allTriangleMats.append(contentsOf: repeatElement(
-                                -1,
-                                count: triBase - allTriangleMats.count
-                            ))
+                        if bambuHasPlates {
+                            allTrianglePlates.append(plateIdx)
                         }
-                        allTriangleMats.append(contentsOf: mesh.triangleMaterials)
-                    }
-                    // Plate membership (independent of color) so the preview can show one plate.
-                    if bambuHasPlates {
-                        let plateIdx = bambuObjPlate[item.objectId]
-                            ?? bambuObjPlate[emission.meshObjectId]
-                            ?? -1
-                        if allTrianglePlates.count < triBase {
-                            allTrianglePlates.append(contentsOf: repeatElement(
-                                -1,
-                                count: triBase - allTrianglePlates.count
-                            ))
-                        }
-                        allTrianglePlates.append(contentsOf: repeatElement(plateIdx, count: triCountThisItem))
                     }
                 }
             }
@@ -741,21 +770,34 @@ public enum ThreeMFMeshParser {
                       canAppend(verts: mesh.vertices.count, tris: mesh.indices.count / 3) else { continue }
                 let baseOffset = UInt32(allVertices.count)
                 let triBase = allIndices.count / 3
-                let localVCount = UInt32(mesh.vertices.count)
+                let objVertCount = mesh.vertices.count
                 allVertices.append(contentsOf: mesh.vertices)
-                for idx in mesh.indices {
-                    if idx < localVCount {
-                        let (offsetIdx, overflow) = idx.addingReportingOverflow(baseOffset)
-                        allIndices.append(overflow ? UInt32.max : offsetIdx)
-                    } else {
-                        allIndices.append(UInt32.max)
-                    }
+                if !mesh.triangleMaterials.isEmpty, allTriangleMats.count < triBase {
+                    allTriangleMats.append(contentsOf: repeatElement(-1, count: triBase - allTriangleMats.count))
                 }
-                if !mesh.triangleMaterials.isEmpty {
-                    if allTriangleMats.count < triBase {
-                        allTriangleMats.append(contentsOf: repeatElement(-1, count: triBase - allTriangleMats.count))
+                for t in stride(from: 0, to: mesh.indices.count, by: 3) {
+                    let i0 = Int(mesh.indices[t])
+                    let i1 = Int(mesh.indices[t + 1])
+                    let i2 = Int(mesh.indices[t + 2])
+                    guard
+                        i0 >= 0, i1 >= 0, i2 >= 0,
+                        i0 < objVertCount, i1 < objVertCount, i2 < objVertCount,
+                        let g0 = UInt32(exactly: i0),
+                        let g1 = UInt32(exactly: i1),
+                        let g2 = UInt32(exactly: i2)
+                    else { continue }
+                    let (a, oa) = g0.addingReportingOverflow(baseOffset)
+                    let (b, ob) = g1.addingReportingOverflow(baseOffset)
+                    let (c, oc) = g2.addingReportingOverflow(baseOffset)
+                    guard !oa, !ob, !oc else { continue }
+                    allIndices.append(a)
+                    allIndices.append(b)
+                    allIndices.append(c)
+                    if !mesh.triangleMaterials.isEmpty {
+                        let srcTri = t / 3
+                        let mat = srcTri < mesh.triangleMaterials.count ? mesh.triangleMaterials[srcTri] : -1
+                        allTriangleMats.append(mat)
                     }
-                    allTriangleMats.append(contentsOf: mesh.triangleMaterials)
                 }
             }
         }
@@ -764,7 +806,6 @@ public enum ThreeMFMeshParser {
             throw ThreeMFMeshParserError.noMeshData
         }
 
-        // Pad trailing tails with -1 so per-triangle arrays match the triangle count.
         let triTarget = allIndices.count / 3
         if !allTriangleMats.isEmpty, allTriangleMats.count < triTarget {
             allTriangleMats.append(contentsOf: repeatElement(-1, count: triTarget - allTriangleMats.count))
@@ -773,43 +814,11 @@ public enum ThreeMFMeshParser {
             allTrianglePlates.append(contentsOf: repeatElement(-1, count: triTarget - allTrianglePlates.count))
         }
 
-        // Filter out triangles with out-of-range indices before SceneKit sees them.
-        // Per-triangle material and plate arrays are filtered in lockstep.
-        let vCount = UInt32(allVertices.count)
-        var filteredIndices: [UInt32] = []
-        filteredIndices.reserveCapacity(allIndices.count)
-        var filteredMats: [Int] = []
-        filteredMats.reserveCapacity(allTriangleMats.count)
-        var filteredPlates: [Int] = []
-        filteredPlates.reserveCapacity(allTrianglePlates.count)
-        var t = 0
-        var filterPoller = CancellationPoller(cancellation)
-        while t * 3 + 2 < allIndices.count {
-            try filterPoller.tick()
-            let a = allIndices[t * 3], b = allIndices[t * 3 + 1], c = allIndices[t * 3 + 2]
-            if a < vCount, b < vCount, c < vCount {
-                filteredIndices.append(a)
-                filteredIndices.append(b)
-                filteredIndices.append(c)
-                if !allTriangleMats.isEmpty, t < allTriangleMats.count {
-                    filteredMats.append(allTriangleMats[t])
-                }
-                if !allTrianglePlates.isEmpty, t < allTrianglePlates.count {
-                    filteredPlates.append(allTrianglePlates[t])
-                }
-            }
-            t += 1
-        }
-
-        guard !filteredIndices.isEmpty else {
-            throw ThreeMFMeshParserError.noMeshData
-        }
-
         progress?(0.8)
-        var mesh = MeshData(vertices: allVertices, indices: filteredIndices, normals: nil)
+        var mesh = MeshData(vertices: allVertices, indices: allIndices, normals: nil)
         mesh.materials = allMaterials
-        mesh.triangleMaterials = filteredMats
-        mesh.trianglePlates = filteredPlates
+        mesh.triangleMaterials = allTriangleMats
+        mesh.trianglePlates = allTrianglePlates
         mesh.plates = bambuConfig.plates.map { PlateInfo(id: $0.id, name: $0.name) }
         mesh.metadata = result.metadata.isEmpty ? nil : result.metadata
         if computesNormals {
@@ -862,10 +871,77 @@ public enum ThreeMFMeshParser {
                     offset += 1
                     continue
                 }
-                return b == 0x3C // Must begin with '<'
+                if b == 0x3C {
+                    if offset + 1 < count, base[offset + 1] == 0x3F {
+                        let declEnd = min(count, offset + 256)
+                        return xmlDeclarationEncodingIsAllowed(base: base, end: declEnd, start: offset)
+                    }
+                    return true
+                }
+                return false
             }
             return false
         }
+    }
+
+    private static func xmlDeclarationEncodingIsAllowed(
+        base: UnsafePointer<UInt8>,
+        end: Int,
+        start: Int
+    ) -> Bool {
+        var i = start
+        while i + 8 < end {
+            if matchesCaseInsensitiveASCII(base: base, at: i, length: end - i, literal: "encoding") {
+                i += 8
+                while i < end, base[i] == 0x20 || base[i] == 0x09 || base[i] == 0x0A || base[i] == 0x0D {
+                    i += 1
+                }
+                guard i < end, base[i] == 0x3D else { return true }
+                i += 1
+                while i < end, base[i] == 0x20 || base[i] == 0x09 || base[i] == 0x0A || base[i] == 0x0D {
+                    i += 1
+                }
+                guard i < end else { return true }
+                let quote = base[i]
+                guard quote == 0x22 || quote == 0x27 else { return true }
+                i += 1
+                let valueStart = i
+                while i < end, base[i] != quote {
+                    i += 1
+                }
+                return encodingLabelIsAllowed(base: base, start: valueStart, end: i)
+            }
+            i += 1
+        }
+        return true
+    }
+
+    private static func encodingLabelIsAllowed(base: UnsafePointer<UInt8>, start: Int, end: Int) -> Bool {
+        let allowed = ["utf-8", "utf-16", "utf-16le", "utf-16be", "us-ascii"]
+        for label in allowed {
+            if end - start == label.count,
+               matchesCaseInsensitiveASCII(base: base, at: start, length: end - start, literal: label)
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func matchesCaseInsensitiveASCII(
+        base: UnsafePointer<UInt8>,
+        at offset: Int,
+        length: Int,
+        literal: String
+    ) -> Bool {
+        let utf8 = Array(literal.utf8)
+        guard length >= utf8.count else { return false }
+        for (idx, expected) in utf8.enumerated() {
+            let b = base[offset + idx]
+            let lower = (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+            guard lower == expected else { return false }
+        }
+        return true
     }
 
     /// True when `xmlData` contains a `<!DOCTYPE` or `<!ENTITY` declaration (case-insensitive),
@@ -880,6 +956,29 @@ public enum ThreeMFMeshParser {
             let count = raw.count
             let doctype: [UInt8] = [0x21, 0x64, 0x6F, 0x63, 0x74, 0x79, 0x70, 0x65] // !doctype
             let entity: [UInt8] = [0x21, 0x65, 0x6E, 0x74, 0x69, 0x74, 0x79] // !entity
+            let prefixLen = min(count, 256)
+            var hasInterleavedNull = false
+            for j in 0 ..< prefixLen where base[j] == 0x00 {
+                hasInterleavedNull = true
+                break
+            }
+            if !hasInterleavedNull {
+                var i = 0
+                while i < count {
+                    guard
+                        let found = memchr(base + i, Int32(0x3C), count - i)?
+                            .assumingMemoryBound(to: UInt8.self)
+                    else { break }
+                    i = base.distance(to: found)
+                    if matchesASCIIIgnoringNulls(base: base, count: count, after: i + 1, lowercaseTarget: doctype)
+                        || matchesASCIIIgnoringNulls(base: base, count: count, after: i + 1, lowercaseTarget: entity)
+                    {
+                        return true
+                    }
+                    i += 1
+                }
+                return false
+            }
             var i = 0
             while i < count {
                 if base[i] == 0x3C { // '<'
@@ -926,6 +1025,7 @@ public enum ThreeMFMeshParser {
         cancellation: ParseCancellation? = nil
     ) throws -> (vertices: [simd_float3], indices: [UInt32])? {
         try cancellation?.check()
+        guard xmlData.count <= 32 * 1024 * 1024 else { return nil }
         // Internal entity expansion is still on in NSXMLParser — skip the fallback entirely
         // when a non-standard encoding, DTD, or entity declaration is present.
         if !isSafeXMLForFoundationParser(xmlData) {
@@ -1055,6 +1155,9 @@ struct BuildItem {
 /// Minimal `XMLParser` delegate used when the byte-level scanner can't recover any meshes.
 /// Reads only `<vertex>` and `<triangle>` inside any `<mesh>` element; aggregate caps abort parsing.
 private final class NSXMLFallbackDelegate: NSObject, XMLParserDelegate {
+    private static let maxElements = 500_000
+    private static let maxDepth = 64
+
     var vertices: [simd_float3] = []
     var indices: [UInt32] = []
     private(set) var aborted = false
@@ -1062,6 +1165,8 @@ private final class NSXMLFallbackDelegate: NSObject, XMLParserDelegate {
     private let maxVertices: Int
     private let maxTriangles: Int
     private var poller: CancellationPoller
+    private var elementCount = 0
+    private var elementDepth = 0
 
     init(maxVertices: Int, maxTriangles: Int, cancellation: ParseCancellation? = nil) {
         self.maxVertices = maxVertices
@@ -1080,6 +1185,13 @@ private final class NSXMLFallbackDelegate: NSObject, XMLParserDelegate {
             parser.abortParsing()
             return
         }
+        elementCount += 1
+        if elementCount > Self.maxElements || elementDepth >= Self.maxDepth {
+            aborted = true
+            parser.abortParsing()
+            return
+        }
+        elementDepth += 1
         let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
         switch local.lowercased() {
         case "mesh":
@@ -1116,6 +1228,9 @@ private final class NSXMLFallbackDelegate: NSObject, XMLParserDelegate {
         namespaceURI _: String?,
         qualifiedName _: String?
     ) {
+        if elementDepth > 0 {
+            elementDepth -= 1
+        }
         let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
         if local.lowercased() == "mesh" {
             inMesh = false
@@ -1261,6 +1376,9 @@ enum FastMeshScanner {
 }
 
 private struct ByteScanner {
+    private static let maxAttributeValueBytes = 4096
+    private static let maxMetadataContentBytes = 16384
+
     let base: UnsafePointer<UInt8>
     let count: Int
     let limits: ResourceLimits
@@ -1535,10 +1653,14 @@ private struct ByteScanner {
             pos += 1
 
             let valStart = pos
-            while pos < count, base[pos] != quoteChar {
+            let maxValEnd = min(count, valStart + Self.maxAttributeValueBytes)
+            while pos < maxValEnd, base[pos] != quoteChar {
                 pos += 1
             }
             let valEnd = pos
+            while pos < count, base[pos] != quoteChar {
+                pos += 1
+            }
             if pos < count {
                 pos += 1
             } // skip closing quote
@@ -1560,7 +1682,11 @@ private struct ByteScanner {
         }
         _ = skipToTagEnd()
 
-        if gotX, gotY, gotZ, x.isFinite, y.isFinite, z.isFinite, totalVertices < limits.maxVertices {
+        if
+            gotX, gotY, gotZ,
+            x.isFinite, y.isFinite, z.isFinite,
+            totalVertices < limits.maxVertices
+        {
             currentVertices.append(simd_float3(x, y, z))
             totalVertices += 1
         }
@@ -1571,7 +1697,8 @@ private struct ByteScanner {
         var gotV1 = false, gotV2 = false, gotV3 = false
         var pid: String?
         var p1Idx: Int?
-        var paintHex: String?
+        var paintStart: Int?
+        var paintEnd: Int?
 
         while pos < count, base[pos] != ByteScanner.gt {
             skipWhitespace()
@@ -1594,10 +1721,14 @@ private struct ByteScanner {
             pos += 1
 
             let valStart = pos
-            while pos < count, base[pos] != quoteChar {
+            let maxValEnd = min(count, valStart + Self.maxAttributeValueBytes)
+            while pos < maxValEnd, base[pos] != quoteChar {
                 pos += 1
             }
             let valEnd = pos
+            while pos < count, base[pos] != quoteChar {
+                pos += 1
+            }
             if pos < count {
                 pos += 1
             }
@@ -1624,8 +1755,8 @@ private struct ByteScanner {
                     pid = stringFromBytes(valStart, valEnd)
                 }
             } else if decodesColors, attrLen == 11, matchesCaseInsensitiveAt(attrStart, "paint_color") {
-                // Bambu/Orca per-triangle MMU paint.
-                paintHex = stringFromBytes(valStart, valEnd)
+                paintStart = valStart
+                paintEnd = valEnd
             }
         }
         _ = skipToTagEnd()
@@ -1641,24 +1772,34 @@ private struct ByteScanner {
             // per 3MF core spec — the common shape for single-color objects.
             let effectivePid = pid ?? currentObjectPid
             let effectiveP1 = p1Idx ?? currentObjectPindex
-            if let effectivePid, let effectiveP1, let range = materialGroups[effectivePid] {
-                if effectiveP1 >= 0, effectiveP1 < range.count {
-                    currentTriMaterials.append(range.lowerBound + effectiveP1)
+            var matIdx = -1
+            if let effectivePid, let effectiveP1, let range = materialGroups[effectivePid],
+               effectiveP1 >= 0, effectiveP1 < range.count
+            {
+                matIdx = range.lowerBound + effectiveP1
+            }
+            var paintState = 0
+            if let paintStart, let paintEnd, paintEnd > paintStart {
+                let paintUTF8 = UnsafeBufferPointer(start: base + paintStart, count: paintEnd - paintStart)
+                paintState = BambuModelConfig.decodePaintColor(utf8: paintUTF8)
+            }
+            let prevTriCount = currentIndices.count / 3 - 1
+            if matIdx >= 0 {
+                if !hasAnyMaterial {
+                    currentTriMaterials.append(contentsOf: repeatElement(-1, count: prevTriCount))
                     hasAnyMaterial = true
-                } else {
-                    currentTriMaterials.append(-1)
                 }
-            } else {
+                currentTriMaterials.append(matIdx)
+            } else if hasAnyMaterial {
                 currentTriMaterials.append(-1)
             }
-            // Per-triangle Bambu paint state (0 = unpainted → object's base extruder).
-            if let paintHex {
-                let state = BambuModelConfig.decodePaintColor(paintHex)
-                currentPaintStates.append(state)
-                if state >= 1 {
+            if paintState != 0 {
+                if !hasAnyPaint {
+                    currentPaintStates.append(contentsOf: repeatElement(0, count: prevTriCount))
                     hasAnyPaint = true
                 }
-            } else {
+                currentPaintStates.append(paintState)
+            } else if hasAnyPaint {
                 currentPaintStates.append(0)
             }
         }
@@ -1726,7 +1867,8 @@ private struct ByteScanner {
             return
         }
         let attrs = readAttributes(["name", "displaycolor"])
-        let name = XMLEntityDecoder.decode(attrs["name"] ?? "")
+        let rawName = XMLEntityDecoder.decode(attrs["name"] ?? "")
+        let name = UntrustedTextSanitizer.singleLine(rawName, maxScalars: 256)
         let color = parseHexColor(attrs["displaycolor"])
         materials.append(BaseMaterial(name: name, color: color))
         _ = skipToTagEnd()
@@ -1767,9 +1909,12 @@ private struct ByteScanner {
         guard !rawName.isEmpty, textEnd > textStart else { return }
         let maxLen = ThreeMFMeshParser.maxMetadataStringLength
         let name = rawName.count > maxLen ? String(rawName.prefix(maxLen)) : rawName
-        let cappedEnd = min(textEnd, textStart + maxLen * 4)
-        var value = XMLEntityDecoder.decode(stringFromBytes(textStart, cappedEnd))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cappedEnd = min(textEnd, textStart + Self.maxMetadataContentBytes)
+        var value = UntrustedTextSanitizer.singleLine(
+            XMLEntityDecoder.decode(stringFromBytes(textStart, cappedEnd))
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            maxScalars: 1024
+        )
         if value.count > maxLen {
             value = String(value.prefix(maxLen))
         }
@@ -1836,10 +1981,14 @@ private struct ByteScanner {
             pos += 1
 
             let valStart = pos
-            while pos < count, base[pos] != quoteChar {
+            let maxValEnd = min(count, valStart + Self.maxAttributeValueBytes)
+            while pos < maxValEnd, base[pos] != quoteChar {
                 pos += 1
             }
             let valEnd = pos
+            while pos < count, base[pos] != quoteChar {
+                pos += 1
+            }
             if pos < count {
                 pos += 1
             }

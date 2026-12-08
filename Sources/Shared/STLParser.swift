@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import simd
 
@@ -115,6 +116,24 @@ public enum STLParser {
     /// overhead (per-chunk allocations + final merge) dwarfs the gain.
     private static let parallelTriangleThreshold = 100_000
 
+    @inline(__always)
+    private static func appendDedupedVertex(
+        x: Float, y: Float, z: Float,
+        vertices: inout [simd_float3],
+        indices: inout [UInt32],
+        vertexMap: inout [VertexKey: UInt32]
+    ) {
+        let key = VertexKey(x: x, y: y, z: z)
+        if let existing = vertexMap[key] {
+            indices.append(existing)
+        } else {
+            let idx = UInt32(vertices.count)
+            vertexMap[key] = idx
+            vertices.append(simd_float3(x, y, z))
+            indices.append(idx)
+        }
+    }
+
     private static func parseBinary(
         data: Data,
         triangleCount: Int,
@@ -181,17 +200,9 @@ public enum STLParser {
                       x2.isFinite, y2.isFinite, z2.isFinite
                 else { continue }
 
-                for (x, y, z) in [(x0, y0, z0), (x1, y1, z1), (x2, y2, z2)] {
-                    let key = VertexKey(x: x, y: y, z: z)
-                    if let existing = vertexMap[key] {
-                        indices.append(existing)
-                    } else {
-                        let idx = UInt32(vertices.count)
-                        vertexMap[key] = idx
-                        vertices.append(simd_float3(x, y, z))
-                        indices.append(idx)
-                    }
-                }
+                appendDedupedVertex(x: x0, y: y0, z: z0, vertices: &vertices, indices: &indices, vertexMap: &vertexMap)
+                appendDedupedVertex(x: x1, y: y1, z: z1, vertices: &vertices, indices: &indices, vertexMap: &vertexMap)
+                appendDedupedVertex(x: x2, y: y2, z: z2, vertices: &vertices, indices: &indices, vertexMap: &vertexMap)
             }
         }
 
@@ -265,18 +276,26 @@ public enum STLParser {
                           x2.isFinite, y2.isFinite, z2.isFinite
                     else { continue }
 
-                    for (x, y, z) in [(x0, y0, z0), (x1, y1, z1), (x2, y2, z2)] {
-                        let key = VertexKey(x: x, y: y, z: z)
-                        if let existing = result.localMap[key] {
-                            result.indices.append(existing)
-                        } else {
-                            let idx = UInt32(result.vertices.count)
-                            result.localMap[key] = idx
-                            result.vertices.append(simd_float3(x, y, z))
-                            result.indices.append(idx)
-                        }
-                    }
+                    appendDedupedVertex(
+                        x: x0, y: y0, z: z0,
+                        vertices: &result.vertices,
+                        indices: &result.indices,
+                        vertexMap: &result.localMap
+                    )
+                    appendDedupedVertex(
+                        x: x1, y: y1, z: z1,
+                        vertices: &result.vertices,
+                        indices: &result.indices,
+                        vertexMap: &result.localMap
+                    )
+                    appendDedupedVertex(
+                        x: x2, y: y2, z: z2,
+                        vertices: &result.vertices,
+                        indices: &result.indices,
+                        vertexMap: &result.localMap
+                    )
                 }
+                result.localMap.removeAll(keepingCapacity: false)
             }
         }
 
@@ -287,16 +306,21 @@ public enum STLParser {
         // Serial merge: walk each chunk's vertex list and remap local→global indices.
         // The merge is O(total_local_vertices) hash lookups — cheap relative to the
         // per-thread work just done.
+        let reserveVerts = min(triangleCount / 2 + 1, 8_000_000)
         var globalMap: [VertexKey: UInt32] = [:]
         var globalVertices: [simd_float3] = []
         var globalIndices: [UInt32] = []
-        globalVertices.reserveCapacity(triangleCount)
+        globalVertices.reserveCapacity(reserveVerts)
         globalIndices.reserveCapacity(triangleCount * 3)
-        globalMap.reserveCapacity(triangleCount)
+        globalMap.reserveCapacity(reserveVerts)
 
+        var remap: [UInt32] = []
         var mergePoller = CancellationPoller(cancellation)
         for chunk in results {
-            var remap = [UInt32](repeating: 0, count: chunk.vertices.count)
+            let n = chunk.vertices.count
+            if remap.count != n {
+                remap = [UInt32](repeating: 0, count: n)
+            }
             for (localIdx, vertex) in chunk.vertices.enumerated() {
                 try mergePoller.tick()
                 let key = VertexKey(x: vertex.x, y: vertex.y, z: vertex.z)
@@ -342,28 +366,45 @@ public enum STLParser {
             let count = raw.count
             var pos = 0
             var poller = CancellationPoller(cancellation)
+            var lastPollPos = 0
             var pendingVerts: [simd_float3] = []
             pendingVerts.reserveCapacity(3)
             var pendingCount = 0
             var pendingInvalid = false
 
             while pos < count {
+                if pos - lastPollPos >= 65536 {
+                    try poller.tick()
+                    lastPollPos = pos
+                }
+
+                var lineStart = pos
+                let newlinePtr = Darwin.memchr(base.advanced(by: pos), 0x0A, count - pos)
+                let lineEnd: Int = newlinePtr.map {
+                    base.distance(to: UnsafePointer($0.assumingMemoryBound(to: UInt8.self)))
+                } ?? count
+                defer { pos = lineEnd < count ? lineEnd + 1 : count }
                 try poller.tick()
+                lastPollPos = lineEnd
+
                 // Skip leading whitespace on the line.
-                while pos < count, base[pos] == 0x20 || base[pos] == 0x09 {
-                    pos += 1
+                while lineStart < lineEnd, base[lineStart] == 0x20 || base[lineStart] == 0x09 {
+                    lineStart += 1
+                }
+                if lineStart >= lineEnd || base[lineStart] == 0x3B {
+                    continue
                 }
 
                 // Match the literal `vertex` followed by whitespace.
-                if pos + 7 <= count,
-                   base[pos] == 0x76, base[pos + 1] == 0x65, base[pos + 2] == 0x72,
-                   base[pos + 3] == 0x74, base[pos + 4] == 0x65, base[pos + 5] == 0x78,
-                   base[pos + 6] == 0x20 || base[pos + 6] == 0x09
+                if lineStart + 7 <= lineEnd,
+                   base[lineStart] == 0x76, base[lineStart + 1] == 0x65, base[lineStart + 2] == 0x72,
+                   base[lineStart + 3] == 0x74, base[lineStart + 4] == 0x65, base[lineStart + 5] == 0x78,
+                   base[lineStart + 6] == 0x20 || base[lineStart + 6] == 0x09
                 {
-                    pos += 6 // past `vertex`
-                    let xRange = try scanFloatToken(base: base, count: count, pos: &pos, poller: &poller)
-                    let yRange = try scanFloatToken(base: base, count: count, pos: &pos, poller: &poller)
-                    let zRange = try scanFloatToken(base: base, count: count, pos: &pos, poller: &poller)
+                    var scan = lineStart + 6 // past `vertex`
+                    let xRange = try scanFloatToken(base: base, count: lineEnd, pos: &scan, poller: &poller)
+                    let yRange = try scanFloatToken(base: base, count: lineEnd, pos: &scan, poller: &poller)
+                    let zRange = try scanFloatToken(base: base, count: lineEnd, pos: &scan, poller: &poller)
                     if let xRange, let yRange, let zRange {
                         let x = parseFloatBytes(base: base, range: xRange)
                         let y = parseFloatBytes(base: base, range: yRange)
@@ -391,29 +432,22 @@ public enum STLParser {
                             pendingVerts.removeAll(keepingCapacity: true)
                             pendingCount = 0
                             pendingInvalid = false
-                            // Bound aggregate triangle count under aggressive crafted input.
                             if indices.count >= limits.maxSTLTriangles * 3 {
                                 break
                             }
                         }
                     }
-                } else if pos + 7 <= count,
-                          base[pos] == 0x65, base[pos + 1] == 0x6E, base[pos + 2] == 0x64,
-                          base[pos + 3] == 0x6C, base[pos + 4] == 0x6F, base[pos + 5] == 0x6F,
-                          base[pos + 6] == 0x70
+                    continue
+                }
+
+                if lineStart + 7 <= lineEnd,
+                   base[lineStart] == 0x65, base[lineStart + 1] == 0x6E, base[lineStart + 2] == 0x64,
+                   base[lineStart + 3] == 0x6C, base[lineStart + 4] == 0x6F, base[lineStart + 5] == 0x6F,
+                   base[lineStart + 6] == 0x70
                 {
-                    // `endloop` — reset partial facet state so malformed loops don't shift alignment.
                     pendingVerts.removeAll(keepingCapacity: true)
                     pendingCount = 0
                     pendingInvalid = false
-                }
-                // Advance to next newline.
-                while pos < count, base[pos] != 0x0A {
-                    try poller.tick()
-                    pos += 1
-                }
-                if pos < count {
-                    pos += 1
                 }
             }
         }

@@ -1,5 +1,7 @@
+import Darwin
 import Foundation
 import XCTest
+import ZIPFoundation
 
 /// Covers the CLI's error-UX surface: format resolution, --size validation, and the
 /// missing/unsupported-file paths. CLI.swift is compiled into this test bundle (see
@@ -182,6 +184,75 @@ final class CLITests: XCTestCase {
         ])) { error in
             XCTAssertTrue((error as? CLIError)?.isUsageError ?? false)
         }
+    }
+
+    func testInfo_stripsAnsiAndBiDiFromMetadataJSON() throws {
+        let poisonedTitle = "\u{1B}[31mPWNED\u{1B}[0m\u{202E}evil"
+        let modelXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <metadata name="Title">\(poisonedTitle)</metadata>
+          <resources>
+            <object id="1">
+              <mesh>
+                <vertices>
+                  <vertex x="0" y="0" z="0" />
+                  <vertex x="1" y="0" z="0" />
+                  <vertex x="0" y="1" z="0" />
+                </vertices>
+                <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+              </mesh>
+            </object>
+          </resources>
+          <build><item objectid="1" /></build>
+        </model>
+        """
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cli-meta-\(UUID().uuidString).3mf")
+        let archive = try Archive(url: url, accessMode: .create)
+        let modelData = Data(modelXML.utf8)
+        try archive.addEntry(
+            with: "3D/3dmodel.model",
+            type: .file,
+            uncompressedSize: Int64(modelData.count)
+        ) { pos, size in
+            modelData.subdata(in: Int(pos) ..< Int(pos) + size)
+        }
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let pipe = Pipe()
+        let originalFD = dup(STDOUT_FILENO)
+        var stdoutRestored = false
+        defer {
+            if !stdoutRestored {
+                fflush(stdout)
+                dup2(originalFD, STDOUT_FILENO)
+                close(originalFD)
+                stdoutRestored = true
+            }
+        }
+
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
+        fflush(stdout)
+
+        try CLI.info(file: url)
+        fflush(stdout)
+
+        dup2(originalFD, STDOUT_FILENO)
+        close(originalFD)
+        stdoutRestored = true
+        pipe.fileHandleForWriting.closeFile()
+
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        XCTAssertFalse(output.unicodeScalars.contains(where: { $0.value == 0x1B }))
+        XCTAssertFalse(output.unicodeScalars.contains(where: { $0.value == 0x202E }))
+
+        let json = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+        let metadata = json?["metadata"] as? [String: Any]
+        let title = metadata?["title"] as? String
+        XCTAssertNotNil(title)
+        XCTAssertFalse(try XCTUnwrap(title?.unicodeScalars.contains(where: { $0.value == 0x1B })))
+        XCTAssertFalse(try XCTUnwrap(title?.unicodeScalars.contains(where: { $0.value == 0x202E })))
     }
 
     func testThumbnail_outOfRangePlateThrowsUsageError() throws {

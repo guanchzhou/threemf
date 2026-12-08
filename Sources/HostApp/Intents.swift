@@ -17,36 +17,55 @@ struct ShowThreeMFInfo: AppIntent {
         false
     }
 
+    private static let parseCancellation = ParseCancellation(timeout: 15)
+
     func perform() async throws -> some IntentResult & ProvidesDialog {
         guard let url = file.fileURL else {
             throw $file.needsValueError("Expected a file with an on-disk URL")
         }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
         let ext = url.pathExtension.lowercased()
+        let fileName = UntrustedTextSanitizer.singleLine(url.lastPathComponent, maxScalars: 512)
         let summary: String
         switch ext {
         case "gcode":
             let toolpath = try GCodeParser.parse(
                 from: url,
                 limits: .quickLook,
+                cancellation: Self.parseCancellation,
                 outputSegmentBudget: 0,
                 computesStatistics: true
             )
             let dims = toolpath.boundingBox.dimensions
             let etaSec = Int(toolpath.estimatedSeconds.rounded())
-            summary = String(
-                format: "%@: %d layers, %d segments, %.1f × %.1f × %.1f mm, ~%dh %02dm est.",
-                url.lastPathComponent,
-                toolpath.layerCount,
-                toolpath.totalSegmentCount,
-                dims.x, dims.y, dims.z,
-                etaSec / 3600, (etaSec % 3600) / 60
+            summary = UntrustedTextSanitizer.singleLine(
+                String(
+                    format: "%@: %d layers, %d segments, %.1f × %.1f × %.1f mm, ~%dh %02dm est.",
+                    fileName,
+                    toolpath.layerCount,
+                    toolpath.totalSegmentCount,
+                    dims.x, dims.y, dims.z,
+                    etaSec / 3600, (etaSec % 3600) / 60
+                ),
+                maxScalars: 512
             )
         case "stl", "3mf":
             let mesh: MeshData = ext == "stl"
-                ? try STLParser.parseMesh(from: url, limits: .quickLook, computesNormals: false)
+                ? try STLParser.parseMesh(
+                    from: url,
+                    limits: .quickLook,
+                    cancellation: Self.parseCancellation,
+                    computesNormals: false
+                )
                 : try ThreeMFMeshParser.parseMesh(
                     from: url,
                     limits: .quickLook,
+                    cancellation: Self.parseCancellation,
                     computesNormals: false,
                     decodesColors: false
                 )
@@ -54,16 +73,17 @@ struct ShowThreeMFInfo: AppIntent {
             let dims = stats.boundingBox.dimensions
             var s = String(
                 format: "%@: %d triangles, %d vertices, %.1f × %.1f × %.1f mm, volume %.1f cm³",
-                url.lastPathComponent,
+                fileName,
                 mesh.indices.count / 3,
                 mesh.vertices.count,
                 dims.x, dims.y, dims.z,
                 stats.volume / 1000
             )
             if let app = mesh.metadata?.application {
-                s += " (sliced with \(app))"
+                let safeApp = UntrustedTextSanitizer.singleLine(app, maxScalars: 512)
+                s += " (sliced with \(safeApp))"
             }
-            summary = s
+            summary = UntrustedTextSanitizer.singleLine(s, maxScalars: 512)
         default:
             throw $file.needsValueError("Expected a .3mf, .stl, or .gcode file")
         }
@@ -91,6 +111,8 @@ struct RenderThreeMFThumbnail: AppIntent {
         false
     }
 
+    private static let parseCancellation = ParseCancellation(timeout: 15)
+
     func perform() async throws -> some IntentResult & ReturnsValue<IntentFile> {
         guard size > 0, size <= Self.maxThumbnailSize else {
             throw $size.needsValueError("Expected size between 1 and \(Self.maxThumbnailSize)")
@@ -98,19 +120,47 @@ struct RenderThreeMFThumbnail: AppIntent {
         guard let url = file.fileURL else {
             throw $file.needsValueError("Expected a file with an on-disk URL")
         }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
         let ext = url.pathExtension.lowercased()
         let scene: SCNScene
         switch ext {
         case "stl":
-            let mesh = try STLParser.parseMesh(from: url, limits: .quickLook)
+            let mesh = try STLParser.parseMesh(
+                from: url,
+                limits: .quickLook,
+                cancellation: Self.parseCancellation
+            )
             scene = SceneBuilder.buildScene(from: mesh)
         case "3mf":
-            let mesh = try ThreeMFMeshParser.parseMesh(from: url, limits: .quickLook)
-            scene = SceneBuilder.buildScene(from: mesh)
+            let fullMesh = try ThreeMFMeshParser.parseMesh(
+                from: url,
+                limits: .quickLook,
+                cancellation: Self.parseCancellation
+            )
+            var displayMesh = fullMesh
+            if fullMesh.plates.count > 1 {
+                let plateZero = fullMesh.submesh(plateIndex: 0)
+                if plateZero.indices.isEmpty {
+                    if let idx = (0 ..< fullMesh.plates.count).first(where: {
+                        !fullMesh.submesh(plateIndex: $0).indices.isEmpty
+                    }) {
+                        displayMesh = fullMesh.submesh(plateIndex: idx)
+                    }
+                } else {
+                    displayMesh = plateZero
+                }
+            }
+            scene = SceneBuilder.buildScene(from: displayMesh)
         case "gcode":
             let toolpath = try GCodeParser.parse(
                 from: url,
                 limits: .quickLook,
+                cancellation: Self.parseCancellation,
                 outputSegmentBudget: GCodeParser.thumbnailSegmentBudget,
                 computesStatistics: false
             )
@@ -135,9 +185,13 @@ struct RenderThreeMFThumbnail: AppIntent {
                 userInfo: [NSLocalizedDescriptionKey: "Failed to encode thumbnail PNG"]
             )
         }
+        let outName = UntrustedTextSanitizer.singleLine(
+            url.deletingPathExtension().lastPathComponent,
+            maxScalars: 256
+        )
         return .result(value: IntentFile(
             data: pngData,
-            filename: "\(url.deletingPathExtension().lastPathComponent).png"
+            filename: "\(outName).png"
         ))
     }
 }

@@ -2,20 +2,20 @@ import AppKit
 
 /// Static keyboard cheat sheet shown via the `?` overlay.
 let keyboardShortcuts: [(key: String, action: String)] = [
-    ("i", "Toggle info HUD"),
-    ("r / 0", "Reset camera view"),
-    ("o", "Orthographic / perspective camera"),
-    ("w", "Wireframe view"),
-    ("g", "Print-bed grid"),
-    ("a", "XYZ axis gizmo"),
-    ("1–6", "Camera presets (top/bottom/front/back/left/right)"),
-    ("⏎", "Load 3D mesh (from plate thumbnail)"),
-    ("← →", "Cycle plates (Bambu 3MF)"),
-    ("↑ ↓", "Step G-code layers"),
-    ("l", "Single-layer / cumulative G-code view"),
-    ("c", "Cycle G-code color mode"),
-    ("p", "Play/pause G-code animation"),
-    ("?", "Show this help"),
+    ("i", String(localized: "Toggle info HUD")),
+    ("r / 0", String(localized: "Reset camera view")),
+    ("o", String(localized: "Orthographic / perspective camera")),
+    ("w", String(localized: "Wireframe view")),
+    ("g", String(localized: "Print-bed grid")),
+    ("a", String(localized: "XYZ axis gizmo")),
+    ("1–6", String(localized: "Camera presets (top/bottom/front/back/left/right)")),
+    ("⏎", String(localized: "Load 3D mesh (from plate thumbnail)")),
+    ("← →", String(localized: "Cycle plates (Bambu 3MF)")),
+    ("↑ ↓", String(localized: "Step G-code layers")),
+    ("l", String(localized: "Single-layer / cumulative G-code view")),
+    ("c", String(localized: "Cycle G-code color mode")),
+    ("p", String(localized: "Play/pause G-code animation")),
+    ("?", String(localized: "Show this help")),
 ]
 
 /// Centered translucent panel listing all keyboard shortcuts. Click outside dismisses.
@@ -49,6 +49,8 @@ final class HelpOverlay: NSVisualEffectView {
         label.textColor = .labelColor
         label.maximumNumberOfLines = 0
         label.lineBreakMode = .byWordWrapping
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         NSLayoutConstraint.activate([

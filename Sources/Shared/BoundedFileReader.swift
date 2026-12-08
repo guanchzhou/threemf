@@ -43,14 +43,14 @@ enum BoundedFileReader {
 
         let declaredSize = Int(st.st_size)
         var data = Data()
-        data.reserveCapacity(min(declaredSize, 4 * 1024 * 1024))
+        data.reserveCapacity(min(declaredSize, 32 * 1024 * 1024))
 
-        let chunkSize = 64 * 1024
+        let chunkSize = 256 * 1024
         var buffer = [UInt8](repeating: 0, count: chunkSize)
         var chunksRead = 0
         while true {
             chunksRead &+= 1
-            if (chunksRead & 0x0F) == 0 {
+            if (chunksRead & 0x03) == 0 {
                 try cancellation?.check()
             }
             let remaining = maxByteCount - data.count

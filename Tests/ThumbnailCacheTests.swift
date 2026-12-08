@@ -170,4 +170,57 @@ final class ThumbnailCacheTests: XCTestCase {
             1_700_000_000_250
         )
     }
+
+    func testSymlinkRepoint_invalidatesCachedThumbnail() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cache-symlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let targetA = dir.appendingPathComponent("target-a.3mf")
+        let targetB = dir.appendingPathComponent("target-b.3mf")
+        try Data(repeating: 0x41, count: 120).write(to: targetA)
+        try Data(repeating: 0x42, count: 240).write(to: targetB)
+
+        let linkURL = dir.appendingPathComponent("link.3mf")
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: targetA)
+
+        ThumbnailCache.store(png, for: linkURL)
+        XCTAssertEqual(ThumbnailCache.cachedThumbnail(for: linkURL), png)
+
+        try FileManager.default.removeItem(at: linkURL)
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: targetB)
+
+        XCTAssertNil(ThumbnailCache.cachedThumbnail(for: linkURL))
+    }
+
+    func testCachedValidatedPNG_rejectsPoisonedCacheFile() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cache-poison-\(UUID().uuidString)", isDirectory: true)
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        let sourceDir = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let url = sourceDir.appendingPathComponent("model.stl")
+        try Data("poison-source".utf8).write(to: url)
+
+        try ThumbnailCache.withIsolatedCache(directory: cacheDir, maxBytes: 1024 * 1024) {
+            ThumbnailCache.store(TestPNG.tiny1x1, for: url)
+            XCTAssertNotNil(ThumbnailCache.cachedThumbnail(for: url))
+            XCTAssertNotNil(ThumbnailCache.cachedValidatedPNG(for: url))
+
+            let files = try FileManager.default.contentsOfDirectory(
+                at: cacheDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )
+            let cacheFile = try XCTUnwrap(files.first(where: { $0.pathExtension == "png" }))
+            try Data([0x00, 0x01, 0x02, 0x03]).write(to: cacheFile)
+
+            XCTAssertNil(ThumbnailCache.cachedValidatedPNG(for: url))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cacheFile.path))
+        }
+    }
 }

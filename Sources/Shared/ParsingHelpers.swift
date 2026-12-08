@@ -55,10 +55,12 @@ enum FastFloatParser {
                 }
                 i += 1
             }
-            if expNeg {
-                result /= pow(10.0, Double(exp))
-            } else {
-                result *= pow(10.0, Double(exp))
+            if result != 0 {
+                if expNeg {
+                    result /= pow(10.0, Double(exp))
+                } else {
+                    result *= pow(10.0, Double(exp))
+                }
             }
         }
 
@@ -153,10 +155,122 @@ enum XMLEntityDecoder {
         } else {
             UInt32(body, radix: 10)
         }
-        guard let cp = codePoint, cp > 0, let scalar = UnicodeScalar(cp) else {
-            return nil
-        }
+        guard let cp = codePoint, cp > 0, let scalar = UnicodeScalar(cp), isLegalXMLCharacter(cp) else { return nil }
         return Character(scalar)
+    }
+
+    private static func isLegalXMLCharacter(_ cp: UInt32) -> Bool {
+        if cp == 0x09 || cp == 0x0A || cp == 0x0D { return true }
+        if cp < 0x20 { return false }
+        if cp >= 0x7F, cp <= 0x9F { return false }
+        if cp >= 0xFDD0, cp <= 0xFDEF { return false }
+        if (cp & 0xFFFE) == 0xFFFE { return false }
+        if isBiDiFormatControl(cp) { return false }
+        return true
+    }
+
+    private static func isBiDiFormatControl(_ cp: UInt32) -> Bool {
+        switch cp {
+        case 0x061C, 0x200E, 0x200F:
+            true
+        case 0x202A ... 0x202E, 0x2066 ... 0x2069:
+            true
+        default:
+            false
+        }
+    }
+}
+
+/// Strips control/BiDi noise and collapses whitespace for untrusted display strings.
+public enum UntrustedTextSanitizer {
+    public static func singleLine(_ input: String, maxScalars: Int = 256) -> String {
+        if input.isEmpty || maxScalars <= 0 { return "" }
+
+        var out = String()
+        out.reserveCapacity(min(input.utf8.count, maxScalars * 4))
+        var keptCount = 0
+        var pendingSpace = false
+        var scalars = input.unicodeScalars.makeIterator()
+
+        while let scalar = scalars.next() {
+            if isDroppedScalar(scalar) { continue }
+
+            if isCollapsibleWhitespace(scalar) {
+                pendingSpace = keptCount > 0
+                continue
+            }
+
+            if keptCount == maxScalars {
+                if out.last == " " { out.removeLast() }
+                out.append("\u{2026}")
+                break
+            }
+
+            if pendingSpace {
+                out.append(" ")
+                keptCount += 1
+                pendingSpace = false
+                if keptCount == maxScalars {
+                    if hasMoreNonWhitespaceAhead(scalars: &scalars) {
+                        out.append("\u{2026}")
+                    }
+                    break
+                }
+            }
+
+            out.append(Character(scalar))
+            keptCount += 1
+            if keptCount == maxScalars, hasMoreNonWhitespaceAhead(scalars: &scalars) {
+                out.append("\u{2026}")
+                break
+            }
+        }
+
+        if out.last == " " { out.removeLast() }
+        return out
+    }
+
+    public static func terminalSafe(_ input: String, maxScalars: Int = 512) -> String {
+        singleLine(input, maxScalars: maxScalars)
+    }
+
+    private static func isDroppedScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        if v <= 0x08 { return true }
+        if v == 0x0B || v == 0x0C { return true }
+        if v >= 0x0E, v <= 0x1F { return true }
+        if v >= 0x7F, v <= 0x9F { return true }
+        if v == 0xFEFF { return true }
+        return isBiDiFormatControlScalar(v)
+    }
+
+    private static func isBiDiFormatControlScalar(_ cp: UInt32) -> Bool {
+        switch cp {
+        case 0x061C, 0x200E, 0x200F:
+            true
+        case 0x202A ... 0x202E, 0x2066 ... 0x2069:
+            true
+        default:
+            false
+        }
+    }
+
+    private static func isCollapsibleWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x09, 0x0A, 0x0D, 0x20, 0x0085, 0x2028, 0x2029:
+            true
+        default:
+            scalar.properties.isWhitespace
+        }
+    }
+
+    private static func hasMoreNonWhitespaceAhead(scalars: inout String.UnicodeScalarView.Iterator) -> Bool {
+        while let scalar = scalars.next() {
+            if isDroppedScalar(scalar) { continue }
+            if isCollapsibleWhitespace(scalar) { continue }
+            return true
+        }
+        return false
     }
 }
 

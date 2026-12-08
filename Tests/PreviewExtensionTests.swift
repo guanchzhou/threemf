@@ -1,0 +1,467 @@
+import AppKit
+import Foundation
+import XCTest
+import ZIPFoundation
+
+@MainActor
+final class PreviewExtensionTests: XCTestCase {
+    private var defaultsSuiteName: String!
+    private var userDefaults: UserDefaults!
+    private var hostWindow: NSWindow!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        defaultsSuiteName = "PreviewExtensionTests.\(UUID().uuidString)"
+        userDefaults = UserDefaults(suiteName: defaultsSuiteName)!
+        hostWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.isReleasedWhenClosed = false
+    }
+
+    override func tearDown() async throws {
+        hostWindow.contentView = nil
+        hostWindow.orderOut(nil)
+        hostWindow = nil
+        userDefaults.removePersistentDomain(forName: defaultsSuiteName)
+        userDefaults = nil
+        defaultsSuiteName = nil
+        try await super.tearDown()
+    }
+
+    // MARK: - Issue #36 default HUD invariants
+
+    func testDefaultHiddenHUD_acrossAllPreviewModes() async throws {
+        let small3MF = try makeSmall3MF()
+        let large3MF = try makeLargePlate3MF()
+        let stl = try makeTinySTL()
+        let gcode = try makeTinyGCode()
+        defer {
+            try? FileManager.default.removeItem(at: small3MF)
+            try? FileManager.default.removeItem(at: large3MF)
+            try? FileManager.default.removeItem(at: stl)
+            try? FileManager.default.removeItem(at: gcode)
+        }
+
+        let vc = PreviewViewController(userDefaults: userDefaults)
+        host(vc: vc)
+
+        try await loadPreview(vc: vc, url: large3MF)
+        assertFreshHUDHidden(vc: vc)
+        XCTAssertNotNil(vc.currentPlateImageView)
+        XCTAssertNotNil(vc.currentShow3DButton)
+
+        try await loadPreview(vc: vc, url: small3MF)
+        assertFreshHUDHidden(vc: vc)
+        XCTAssertNotNil(vc.currentSceneView)
+
+        try await loadPreview(vc: vc, url: stl)
+        assertFreshHUDHidden(vc: vc)
+        XCTAssertNotNil(vc.currentSceneView)
+
+        try await loadPreview(vc: vc, url: gcode)
+        assertFreshHUDHidden(vc: vc)
+        XCTAssertNotNil(vc.currentSceneView)
+    }
+
+    func testHUD_togglePersistenceKeyboardHelpAndShow3D() async throws {
+        let large3MF = try makeLargePlate3MF()
+        let stl = try makeTinySTL()
+        defer {
+            try? FileManager.default.removeItem(at: large3MF)
+            try? FileManager.default.removeItem(at: stl)
+        }
+
+        let vc = PreviewViewController(userDefaults: userDefaults)
+        host(vc: vc)
+        try await loadPreview(vc: vc, url: large3MF)
+
+        vc.infoBadgeButton?.performClick(nil)
+        XCTAssertTrue(vc.isHUDVisible)
+        XCTAssertEqual(vc.currentHUDView?.isHidden, false)
+        XCTAssertEqual(vc.infoBadgeButton?.isHidden, true)
+        XCTAssertTrue(userDefaults.bool(forKey: PreviewViewController.showsInfoHUDDefaultsKey))
+
+        let vc2 = PreviewViewController(userDefaults: userDefaults)
+        host(vc: vc2)
+        try await loadPreview(vc: vc2, url: stl)
+        XCTAssertTrue(vc2.isHUDVisible)
+        XCTAssertEqual(vc2.currentHUDView?.isHidden, false)
+
+        vc2.currentHUDView?.closeButtonForTesting.performClick(nil)
+        await waitUntil { !vc2.isHUDVisible && vc2.currentHUDView?.isHidden == true }
+        XCTAssertFalse(userDefaults.bool(forKey: PreviewViewController.showsInfoHUDDefaultsKey))
+        XCTAssertEqual(vc2.infoBadgeButton?.isHidden, false)
+
+        let iDown = keyEvent(characters: "i", keyCode: 34)
+        XCTAssertTrue(vc2.handleRootKeyDown(event: iDown))
+        XCTAssertTrue(vc2.isHUDVisible)
+        XCTAssertTrue(vc2.handleSceneKeyDown(event: iDown))
+        await waitUntil { !vc2.isHUDVisible && vc2.currentHUDView?.isHidden == true }
+
+        userDefaults.set(true, forKey: PreviewViewController.showsInfoHUDDefaultsKey)
+        let vc3 = PreviewViewController(userDefaults: userDefaults)
+        host(vc: vc3)
+        try await loadPreview(vc: vc3, url: large3MF)
+        XCTAssertTrue(vc3.isHUDVisible)
+
+        let enter = keyEvent(characters: "\r", keyCode: 36)
+        XCTAssertTrue(vc3.handleRootKeyDown(event: enter))
+        await waitUntil(timeout: 20) { vc3.currentSceneView != nil }
+        XCTAssertTrue(vc3.isHUDVisible)
+
+        let question = keyEvent(characters: "?", keyCode: 12)
+        XCTAssertTrue(vc3.handleRootKeyDown(event: question))
+        XCTAssertNotNil(vc3.currentHelpView)
+        let escape = keyEvent(characters: "\u{1B}", keyCode: 53)
+        XCTAssertTrue(vc3.handleRootKeyDown(event: escape))
+        XCTAssertNil(vc3.currentHelpView)
+    }
+
+    func testHiddenHUD_hitTestPassThroughInTopLeft() async throws {
+        let small3MF = try makeSmall3MF()
+        defer { try? FileManager.default.removeItem(at: small3MF) }
+
+        let vc = PreviewViewController(userDefaults: userDefaults)
+        host(vc: vc)
+        try await loadPreview(vc: vc, url: small3MF)
+        XCTAssertFalse(vc.isHUDVisible)
+
+        guard let hud = vc.currentHUDView else {
+            XCTFail("missing HUD")
+            return
+        }
+        let topLeftInHUD = NSPoint(x: 8, y: hud.bounds.height - 8)
+        let hit = hud.hitTest(topLeftInHUD)
+        XCTAssertNil(hit)
+    }
+
+    func testDeferredBambuPlateInfo_fetchesPlate2WhenSwitchedHiddenThenHUDToggledOn() async throws {
+        let plate2WeightGrams = 42.5
+        let plate2PredictionSeconds = 3661
+        let plate2JSON = Data(
+            """
+            {"title":"Plate 2","weight":42.5,"prediction":3661,"printer_model_id":"Bambu Lab P1S"}
+            """.utf8
+        )
+        let parsedPlate2 = try XCTUnwrap(BambuPlateInfo.parse(plate2JSON))
+        XCTAssertEqual(parsedPlate2.totalFilamentGrams, plate2WeightGrams)
+        XCTAssertEqual(parsedPlate2.predictionSeconds, plate2PredictionSeconds)
+
+        let archiveURL = try makeTwoPlateLargeBambu3MF(plate2JSON: plate2JSON)
+        defer { try? FileManager.default.removeItem(at: archiveURL) }
+        let fileSize = try archiveURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        XCTAssertGreaterThanOrEqual(fileSize, 2 * 1024 * 1024)
+
+        let vc = PreviewViewController(userDefaults: userDefaults)
+        host(vc: vc)
+        try await loadPreview(vc: vc, url: archiveURL)
+
+        XCTAssertFalse(vc.isHUDVisible)
+        XCTAssertEqual(vc.currentPlateLabel?.stringValue, "Plate 1 / 2")
+
+        let right = keyEvent(characters: "", keyCode: 124)
+        XCTAssertTrue(vc.handleRootKeyDown(event: right))
+        await waitUntil { vc.currentPlateLabel?.stringValue == "Plate 2 / 2" }
+
+        vc.infoBadgeButton?.performClick(nil)
+        XCTAssertTrue(vc.isHUDVisible)
+        let expectedFilament = String(format: "%.1f g", plate2WeightGrams)
+        let printHours = plate2PredictionSeconds / 3600
+        let printMinutes = (plate2PredictionSeconds % 3600) / 60
+        let expectedPrintTime = printHours > 0 ? "\(printHours)h \(printMinutes)m" : "\(printMinutes)m"
+
+        await waitUntil(timeout: 10) {
+            guard let hud = vc.currentHUDView else { return false }
+            let text = self.recursiveTextFieldStrings(in: hud).joined(separator: "\n")
+            return text.contains(expectedFilament) && text.contains(expectedPrintTime)
+        }
+
+        guard let hud = vc.currentHUDView else {
+            XCTFail("missing HUD")
+            return
+        }
+        let hudText = recursiveTextFieldStrings(in: hud).joined(separator: "\n")
+        XCTAssertTrue(hudText.contains(expectedFilament))
+        XCTAssertTrue(hudText.contains(expectedPrintTime))
+
+        hud.closeButtonForTesting.performClick(nil)
+        XCTAssertNil(hud.hitTest(NSPoint(x: 8, y: 8)))
+    }
+
+    func testHUD_fitsNarrow240PreviewPane() async throws {
+        let stl = try makeTinySTL()
+        defer { try? FileManager.default.removeItem(at: stl) }
+
+        let vc = PreviewViewController(userDefaults: userDefaults)
+        resizeHost(to: NSSize(width: 240, height: 240))
+        host(vc: vc)
+        try await loadPreview(vc: vc, url: stl)
+
+        vc.infoBadgeButton?.performClick(nil)
+        vc.view.layoutSubtreeIfNeeded()
+
+        guard let hud = vc.currentHUDView else {
+            XCTFail("missing HUD")
+            return
+        }
+        let frameInView = hud.convert(hud.bounds, to: vc.view)
+        XCTAssertLessThanOrEqual(frameInView.width, 240.5)
+        XCTAssertGreaterThanOrEqual(frameInView.minX, 0)
+        XCTAssertLessThanOrEqual(frameInView.maxX, 240.5)
+    }
+
+    func testLocalizableXCStrings_containsHUDAccessibilityKeys() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let extensionDir = repoRoot.appendingPathComponent("Sources/PreviewExtension", isDirectory: true)
+        let catalogURL = extensionDir.appendingPathComponent("Localizable.xcstrings")
+        let data = try Data(contentsOf: catalogURL)
+        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let strings = try XCTUnwrap(root?["strings"] as? [String: Any])
+
+        for key in [
+            "Show info",
+            "Hide info",
+            "Model info",
+            "Toggle info HUD",
+            "Keyboard shortcuts",
+        ] {
+            XCTAssertNotNil(strings[key], "missing localization key: \(key)")
+        }
+
+        let swiftSources = try FileManager.default.contentsOfDirectory(
+            at: extensionDir,
+            includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "swift" }
+
+        let pattern = #"String\(localized:\s*"([^"]+)"\)"#
+        let regex = try NSRegularExpression(pattern: pattern)
+        var localizedLiterals: Set<String> = []
+        for source in swiftSources {
+            let text = try String(contentsOf: source, encoding: .utf8)
+            let range = NSRange(text.startIndex ..< text.endIndex, in: text)
+            regex.enumerateMatches(in: text, range: range) { match, _, _ in
+                guard let match, match.numberOfRanges > 1,
+                      let literalRange = Range(match.range(at: 1), in: text) else { return }
+                localizedLiterals.insert(String(text[literalRange]))
+            }
+        }
+
+        XCTAssertFalse(localizedLiterals.isEmpty, "expected String(localized:) literals in PreviewExtension")
+        for literal in localizedLiterals.sorted() {
+            XCTAssertNotNil(strings[literal], "PreviewExtension uses uncatalogued literal: \(literal)")
+        }
+    }
+
+    // MARK: - Host / load helpers
+
+    private func host(vc: PreviewViewController) {
+        hostWindow.contentView = vc.view
+        vc.view.frame = hostWindow.contentView!.bounds
+        vc.view.autoresizingMask = [.width, .height]
+        vc.view.layoutSubtreeIfNeeded()
+    }
+
+    private func resizeHost(to size: NSSize) {
+        hostWindow.setContentSize(size)
+        hostWindow.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    private func loadPreview(vc: PreviewViewController, url: URL) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            vc.preparePreviewOfFile(at: url) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        vc.view.layoutSubtreeIfNeeded()
+        await Task.yield()
+    }
+
+    private func assertFreshHUDHidden(vc: PreviewViewController) {
+        XCTAssertFalse(vc.isHUDVisible)
+        XCTAssertEqual(vc.currentHUDView?.isHidden, true)
+        XCTAssertEqual(vc.infoBadgeButton?.isHidden, false)
+        XCTAssertEqual(vc.currentHelpBadgeButton?.isHidden, false)
+    }
+
+    private func waitUntil(timeout: TimeInterval = 5, _ predicate: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if predicate() { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("condition not met within \(timeout)s")
+    }
+
+    private func recursiveTextFieldStrings(in view: NSView) -> [String] {
+        var strings: [String] = []
+        if let field = view as? NSTextField {
+            strings.append(field.stringValue)
+        }
+        for subview in view.subviews {
+            strings.append(contentsOf: recursiveTextFieldStrings(in: subview))
+        }
+        return strings
+    }
+
+    private func keyEvent(characters: String, keyCode: UInt16) -> NSEvent {
+        NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: hostWindow.windowNumber,
+            context: nil,
+            characters: characters,
+            charactersIgnoringModifiers: characters,
+            isARepeat: false,
+            keyCode: keyCode
+        )!
+    }
+
+    // MARK: - Fixtures
+
+    private func makeSmall3MF() throws -> URL {
+        let modelXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <resources>
+            <object id="1">
+              <mesh>
+                <vertices>
+                  <vertex x="0" y="0" z="0" />
+                  <vertex x="10" y="0" z="0" />
+                  <vertex x="0" y="10" z="0" />
+                </vertices>
+                <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+              </mesh>
+            </object>
+          </resources>
+          <build><item objectid="1" /></build>
+        </model>
+        """
+        return try makeArchive(entries: [("3D/3dmodel.model", Data(modelXML.utf8))])
+    }
+
+    private func makeLargePlate3MF() throws -> URL {
+        let modelXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <resources>
+            <object id="1">
+              <mesh>
+                <vertices>
+                  <vertex x="0" y="0" z="0" />
+                  <vertex x="10" y="0" z="0" />
+                  <vertex x="0" y="10" z="0" />
+                </vertices>
+                <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+              </mesh>
+            </object>
+          </resources>
+          <build><item objectid="1" /></build>
+        </model>
+        """
+        var padding = Data(count: 2 * 1024 * 1024 + 8192)
+        for index in padding.indices {
+            padding[index] = UInt8((index * 17 + 31) % 256)
+        }
+        let url = try makeArchive(entries: [
+            ("3D/3dmodel.model", Data(modelXML.utf8)),
+            ("Metadata/plate_1.png", TestPNG.tiny1x1),
+            ("Metadata/padding.bin", padding),
+        ])
+        let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        XCTAssertGreaterThanOrEqual(fileSize, 2 * 1024 * 1024)
+        return url
+    }
+
+    private func makeTwoPlateLargeBambu3MF(plate2JSON: Data) throws -> URL {
+        let modelXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <resources>
+            <object id="1">
+              <mesh>
+                <vertices>
+                  <vertex x="0" y="0" z="0" />
+                  <vertex x="10" y="0" z="0" />
+                  <vertex x="0" y="10" z="0" />
+                </vertices>
+                <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+              </mesh>
+            </object>
+          </resources>
+          <build><item objectid="1" /></build>
+        </model>
+        """
+        var padding = Data(count: 2 * 1024 * 1024 + 8192)
+        for index in padding.indices {
+            padding[index] = UInt8((index * 17 + 31) % 256)
+        }
+        return try makeArchive(entries: [
+            ("3D/3dmodel.model", Data(modelXML.utf8)),
+            ("Metadata/plate_1.png", TestPNG.tiny1x1),
+            ("Metadata/plate_2.png", TestPNG.tiny1x1),
+            ("Metadata/plate_2.json", plate2JSON),
+            ("Metadata/padding.bin", padding),
+        ])
+    }
+
+    private func makeTinySTL() throws -> URL {
+        let ascii = """
+        solid tri
+          facet normal 0 0 1
+            outer loop
+              vertex 0 0 0
+              vertex 1 0 0
+              vertex 0 1 0
+            endloop
+          endfacet
+        endsolid tri
+        """
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("preview-\(UUID().uuidString).stl")
+        try Data(ascii.utf8).write(to: url)
+        return url
+    }
+
+    private func makeTinyGCode() throws -> URL {
+        let gcode = """
+        G0 X0 Y0 Z0.2 F600
+        G1 X10 Y10 E1
+        G0 X0 Y0 Z0.4
+        G1 X10 Y10 E2
+        """
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("preview-\(UUID().uuidString).gcode")
+        try Data(gcode.utf8).write(to: url)
+        return url
+    }
+
+    private func makeArchive(entries: [(String, Data)]) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("preview-\(UUID().uuidString).3mf")
+        let archive = try Archive(url: url, accessMode: .create)
+        for (path, data) in entries {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                compressionMethod: .none
+            ) { pos, size in
+                data.subdata(in: Int(pos) ..< Int(pos) + size)
+            }
+        }
+        return url
+    }
+}

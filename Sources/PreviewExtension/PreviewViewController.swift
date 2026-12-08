@@ -6,9 +6,6 @@ import simd
 
 private let log = Logger(subsystem: "com.andreymaltsev.3mf-quicklook", category: "preview")
 
-/// Longest edge, in pixels, that embedded thumbnails are decoded to for the preview window.
-private let previewImageMaxPixelSize = 4096
-
 /// The one `ThreeMFArchive` opened for a previewed file. `ThreeMFArchive` is not thread-safe,
 /// so the archive is opened and used only on `queue`.
 private final class PreviewArchiveSession: @unchecked Sendable {
@@ -82,13 +79,21 @@ private struct PreviewContentState {
     var toolpathColorMode: ToolpathSceneBuilder.ColorMode = .layerRainbow
     var showsAxisGizmo = false
     var showsBedGrid = false
+    var plateImagesByIndex: [Int: NSImage] = [:]
+    var preparedPlateScenes: [Int: PreparedMeshScene] = [:]
 }
 
 @MainActor
 class PreviewViewController: NSViewController, @preconcurrency QLPreviewingController {
+    static let showsInfoHUDDefaultsKey = "showsInfoHUD"
+
     /// File-size threshold below which we skip the embedded-thumbnail path entirely
     /// and load the 3D scene directly. Small 3MFs parse in well under a second.
     private static let autoLoad3DSizeThreshold: Int64 = 2 * 1024 * 1024 // 2 MB
+
+    let userDefaults: UserDefaults
+
+    private(set) var isHUDVisible: Bool
 
     private var state = PreviewContentState()
     /// Set for `.3mf` previews only.
@@ -97,6 +102,8 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     private weak var scnView: ZoomSCNView?
     private weak var hudView: HUDOverlay?
     private weak var helpView: HelpOverlay?
+    private weak var helpBadgeButton: NSButton?
+    private(set) weak var infoBadgeButton: NSButton?
     private weak var helpClickRecognizer: NSClickGestureRecognizer?
     private weak var plateImageView: NSImageView?
     private weak var plateLabel: NSTextField?
@@ -106,6 +113,10 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     private weak var toolpathModelNode: SCNNode?
     private weak var layerScrubber: LayerScrubber?
     private var animationTask: Task<Void, Never>?
+
+    private var hudAnimationGeneration: UInt64 = 0
+    private var plateSwitchGeneration: UInt64 = 0
+    private var plateSwitchCancellation: ParseCancellation?
 
     /// Bumped when a new preview starts so in-flight background parses cannot mutate UI after dismiss.
     private var previewLoadGeneration: UInt64 = 0
@@ -128,11 +139,15 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     private func teardownActiveViews(preservingArchiveSession: Bool) {
         animationTask?.cancel()
         animationTask = nil
+        plateSwitchCancellation?.cancel()
+        plateSwitchCancellation = nil
         if let recognizer = helpClickRecognizer {
             view.removeGestureRecognizer(recognizer)
             helpClickRecognizer = nil
         }
         helpView = nil
+        helpBadgeButton = nil
+        infoBadgeButton = nil
         scnView?.scene = nil
         scnView = nil
         hudView = nil
@@ -167,6 +182,34 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         teardownActiveViews(preservingArchiveSession: false)
     }
 
+    override convenience init(nibName nibNameOrNil: NSNib.Name?, bundle nibBundleOrNil: Bundle?) {
+        self.init(userDefaults: .standard, nibName: nibNameOrNil, bundle: nibBundleOrNil)
+    }
+
+    init(
+        userDefaults: UserDefaults,
+        nibName nibNameOrNil: NSNib.Name? = nil,
+        bundle nibBundleOrNil: Bundle? = nil
+    ) {
+        self.userDefaults = userDefaults
+        isHUDVisible = userDefaults.object(forKey: Self.showsInfoHUDDefaultsKey) as? Bool ?? false
+        super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
+    }
+
+    required init?(coder: NSCoder) {
+        userDefaults = .standard
+        isHUDVisible = userDefaults.object(forKey: Self.showsInfoHUDDefaultsKey) as? Bool ?? false
+        super.init(coder: coder)
+    }
+
+    var currentHUDView: HUDOverlay? { hudView }
+    var currentHelpBadgeButton: NSButton? { helpBadgeButton }
+    var currentHelpView: HelpOverlay? { helpView }
+    var currentSceneView: ZoomSCNView? { scnView }
+    var currentPlateImageView: NSImageView? { plateImageView }
+    var currentPlateLabel: NSTextField? { plateLabel }
+    var currentShow3DButton: Show3DButton? { show3DButton }
+
     override func loadView() {
         let v = KeyableView()
         v.keyDownHandler = { [weak self] event in
@@ -177,8 +220,12 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     /// Returns true if the event was handled. Used by both KeyableView (thumbnail mode)
     /// and ZoomSCNView (3D mode) so the same shortcuts work in both views.
-    fileprivate func handleRootKeyDown(event: NSEvent) -> Bool {
+    func handleRootKeyDown(event: NSEvent) -> Bool {
         let key = Int(event.keyCode)
+        if key == 53, helpView != nil {
+            toggleHelp()
+            return true
+        }
         if key == 123 {
             cyclePlate(-1); return true
         } // left arrow
@@ -254,9 +301,11 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 } catch {
                     log.error("STL parse failed: \(error.localizedDescription, privacy: .public)")
                     DispatchQueue.main.async {
-                        h(self.isPreviewLoadCurrent(loadGeneration)
-                            ? PreviewError.meshLoadFailed(underlying: error)
-                            : nil)
+                        h(
+                            self.isPreviewLoadCurrent(loadGeneration)
+                                ? PreviewError.meshLoadFailed(underlying: error)
+                                : nil
+                        )
                     }
                 }
             }
@@ -282,9 +331,11 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 } catch {
                     log.error("G-code parse failed: \(error.localizedDescription, privacy: .public)")
                     DispatchQueue.main.async {
-                        h(self.isPreviewLoadCurrent(loadGeneration)
-                            ? PreviewError.meshLoadFailed(underlying: error)
-                            : nil)
+                        h(
+                            self.isPreviewLoadCurrent(loadGeneration)
+                                ? PreviewError.meshLoadFailed(underlying: error)
+                                : nil
+                        )
                     }
                 }
             }
@@ -307,6 +358,15 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         normalProgress: ((Float) -> Void)? = nil
     ) throws -> PreparedMeshScene {
         var displayMesh = mesh.plates.count > 1 ? mesh.submesh(plateIndex: plateIndex) : mesh
+        if mesh.plates.count > 1, displayMesh.indices.isEmpty {
+            if let fallbackIndex = (0 ..< mesh.plates.count).first(where: {
+                !mesh.submesh(plateIndex: $0).indices.isEmpty
+            }) {
+                displayMesh = mesh.submesh(plateIndex: fallbackIndex)
+            } else {
+                displayMesh = mesh
+            }
+        }
         if displayMesh.normals == nil {
             try displayMesh.computeNormals(progress: normalProgress, cancellation: cancellation)
         }
@@ -343,11 +403,9 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         self.scnView = scnView
         toolpathModelNode = scene.rootNode.childNode(withName: "toolpath", recursively: false)
 
-        let hud = makePinnedHUD()
-        hud.update(toolpathStats: makeToolpathStats(for: toolpath))
-        hudView = hud
-
-        addHelpBadge()
+        installOverlayChrome { hud in
+            hud.update(toolpathStats: makeToolpathStats(for: toolpath))
+        }
 
         if toolpath.layerCount > 1 {
             let scrubber = LayerScrubber(layerCount: toolpath.layerCount)
@@ -476,23 +534,23 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             return
         }
 
-        session.async { archive in
+        let maxPx = targetPreviewMaxPixelSize()
+        session.async { [weak self] archive in
             var plates: [ThreeMFExtractor.PlateThumbnail] = []
             var image: CGImage?
-            var firstPlateInfo: BambuPlateInfo?
             if let archive {
                 plates = ThreeMFExtractor.listPlates(from: archive)
-                if let first = plates.first, let data = try? ThreeMFExtractor.extractPlate(first, from: archive) {
-                    image = SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: previewImageMaxPixelSize)
+                if let first = plates.first,
+                   let data = try? ThreeMFExtractor.extractPlate(first, from: archive, cacheOnDisk: false)
+                {
+                    image = SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: maxPx)
                 }
                 if image == nil, let data = try? ThreeMFExtractor.extractThumbnail(from: archive) {
-                    image = SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: previewImageMaxPixelSize)
+                    image = SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: maxPx)
                 }
-                let firstIdx = plates.first?.index ?? 1
-                firstPlateInfo = ThreeMFExtractor.extractPlateInfo(plateIndex: firstIdx, from: archive)
             }
-            DispatchQueue.main.async {
-                guard self.isPreviewLoadCurrent(loadGeneration) else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isPreviewLoadCurrent(loadGeneration) else {
                     h(nil)
                     return
                 }
@@ -502,23 +560,22 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 }
                 self.state.plates = plates
                 self.state.currentPlateIndex = 0
-                let plateNum = plates.first?.index ?? 1
-                if let firstPlateInfo {
-                    self.state.plateInfoByNumber[plateNum] = firstPlateInfo
+
+                let nsImage = NSImage(cgImage: image, size: .zero)
+                self.cachePlateImage(nsImage, at: 0)
+                self.showImage(nsImage)
+
+                self.installOverlayChrome { hud in
+                    hud.updatePlatePreview(
+                        fileSize: fileSize,
+                        plateNumber: 1,
+                        plateCount: max(1, plates.count),
+                        bambuPlate: nil
+                    )
                 }
-                self.state.plateInfoRequested.insert(plateNum)
-
-                self.showImage(NSImage(cgImage: image, size: .zero))
-
-                let hud = self.makePinnedHUD()
-                hud.updatePlatePreview(
-                    fileSize: fileSize,
-                    plateNumber: 1,
-                    plateCount: max(1, plates.count),
-                    bambuPlate: firstPlateInfo
-                )
-                self.hudView = hud
-                self.addHelpBadge()
+                if self.isHUDVisible {
+                    self.requestPlateInfoIfNeeded()
+                }
 
                 if plates.count > 1 {
                     self.showPlateLabel()
@@ -542,6 +599,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         nonisolated(unsafe) let h = handler
         let loadGeneration = load.generation
         let cancellation = load.cancellation
+        let shouldExtractPlateInfo = isHUDVisible
         session.async { archive in
             do {
                 guard let archive else { throw ThreeMFMeshParserError.cannotOpenArchive }
@@ -552,7 +610,9 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                     computesNormals: false
                 )
                 let plateNum = mesh.plates.first?.id ?? 1
-                let plateInfo = ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive)
+                let plateInfo = shouldExtractPlateInfo
+                    ? ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive)
+                    : nil
                 let prepared = try Self.prepareMeshScene(
                     from: mesh,
                     plateIndex: 0,
@@ -565,8 +625,8 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                     if self.isPreviewLoadCurrent(loadGeneration) {
                         if let plateInfo {
                             self.state.plateInfoByNumber[plateNum] = plateInfo
+                            self.state.plateInfoRequested.insert(plateNum)
                         }
-                        self.state.plateInfoRequested.insert(plateNum)
                         self.showPreparedMeshScene(prepared)
                     }
                     h(nil)
@@ -574,9 +634,11 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             } catch {
                 log.error("3MF mesh parse failed: \(error.localizedDescription, privacy: .public)")
                 DispatchQueue.main.async {
-                    h(self.isPreviewLoadCurrent(loadGeneration)
-                        ? PreviewError.meshLoadFailed(underlying: error)
-                        : nil)
+                    h(
+                        self.isPreviewLoadCurrent(loadGeneration)
+                            ? PreviewError.meshLoadFailed(underlying: error)
+                            : nil
+                    )
                 }
             }
         }
@@ -585,27 +647,60 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     // MARK: - Plate cycling
 
     private func showPlateLabel() {
-        let prev = makePlateChevron(symbol: "‹", action: #selector(plateChevronPrev))
-        let next = makePlateChevron(symbol: "›", action: #selector(plateChevronNext))
+        let prev = makePlateChevron(
+            symbol: "‹",
+            action: #selector(plateChevronPrev),
+            accessibilityLabel: String(localized: "Previous plate")
+        )
+        let next = makePlateChevron(
+            symbol: "›",
+            action: #selector(plateChevronNext),
+            accessibilityLabel: String(localized: "Next plate")
+        )
 
         let label = NSTextField(labelWithString: plateLabelText())
         label.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        label.textColor = .secondaryLabelColor
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let stack = NSStackView(views: [prev, label, next])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+
+        let pill = NSVisualEffectView()
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            pill.material = .windowBackground
+            pill.blendingMode = .behindWindow
+        } else {
+            pill.material = .hudWindow
+            pill.blendingMode = .withinWindow
+        }
+        pill.state = .active
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 6
+        pill.layer?.masksToBounds = true
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(stack)
+        view.addSubview(pill)
+
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -4),
+
+            pill.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            pill.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+            pill.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -110),
         ])
         plateLabel = label
     }
 
-    private func makePlateChevron(symbol: String, action: Selector) -> NSButton {
+    private func makePlateChevron(symbol: String, action: Selector, accessibilityLabel: String) -> NSButton {
         let button = NSButton()
         button.title = symbol
         button.isBordered = false
@@ -615,6 +710,8 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         button.target = self
         button.action = action
         button.setButtonType(.momentaryChange)
+        button.toolTip = accessibilityLabel
+        button.setAccessibilityLabel(accessibilityLabel)
         button.setContentHuggingPriority(.required, for: .horizontal)
         return button
     }
@@ -633,7 +730,8 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 format: String(localized: "Plate %d / %d"),
                 state.currentPlateIndex + 1, state.meshPlates.count
             )
-            let name = state.meshPlates[safe: state.currentPlateIndex]?.name ?? ""
+            let rawName = state.meshPlates[safe: state.currentPlateIndex]?.name ?? ""
+            let name = UntrustedTextSanitizer.singleLine(rawName, maxScalars: 120)
             return name.isEmpty ? base : "\(base) · \(name)"
         }
         let n = state.plates.count
@@ -664,19 +762,29 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             plateCount: state.plates.count,
             bambuPlate: state.plateInfoByNumber[plateNum]
         )
-        requestPlateInfo(plateNumber: plateNum)
+        if isHUDVisible {
+            requestPlateInfo(plateNumber: plateNum)
+        }
 
+        if let cached = state.plateImagesByIndex[next] {
+            plateImageView?.image = cached
+            return
+        }
+
+        let maxPx = targetPreviewMaxPixelSize()
         session.async { archive in
             guard let archive,
-                  let data = try? ThreeMFExtractor.extractPlate(plate, from: archive),
-                  let image = SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: previewImageMaxPixelSize)
+                  let data = try? ThreeMFExtractor.extractPlate(plate, from: archive, cacheOnDisk: false),
+                  let image = SafePNGValidator.cgImage(fromPNG: data, maxPixelSize: maxPx)
             else { return }
+            let nsImage = NSImage(cgImage: image, size: .zero)
             DispatchQueue.main.async {
                 guard self.archiveSession === session,
                       self.scnView == nil,
                       self.state.plates[safe: self.state.currentPlateIndex] == plate
                 else { return }
-                self.plateImageView?.image = NSImage(cgImage: image, size: .zero)
+                self.cachePlateImage(nsImage, at: next)
+                self.plateImageView?.image = nsImage
             }
         }
     }
@@ -707,6 +815,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         previewCancellation = load.cancellation
         let loadGeneration = load.generation
         let cancellation = load.cancellation
+        let shouldExtractPlateInfo = isHUDVisible
 
         show3DButton = nil
         sender.removeFromSuperview()
@@ -736,8 +845,12 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 )
                 let initialIdx = mesh.plates.indices.contains(selectedPlateIndex) ? selectedPlateIndex : 0
                 let plateNum = mesh.plates[safe: initialIdx]?.id ?? (initialIdx + 1)
-                let plateInfo = existingPlateInfos[plateNum]
-                    ?? ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive)
+                var plateInfo = existingPlateInfos[plateNum]
+                var didExtractPlateInfo = false
+                if plateInfo == nil, shouldExtractPlateInfo {
+                    plateInfo = ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive)
+                    didExtractPlateInfo = plateInfo != nil
+                }
                 let prepared = try Self.prepareMeshScene(
                     from: mesh,
                     plateIndex: initialIdx,
@@ -753,10 +866,14 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                     self.plateImageView = nil
                     self.plateLabel = nil
                     self.hudView = nil
+                    self.helpBadgeButton = nil
+                    self.infoBadgeButton = nil
                     if let plateInfo {
                         self.state.plateInfoByNumber[plateNum] = plateInfo
                     }
-                    self.state.plateInfoRequested.insert(plateNum)
+                    if didExtractPlateInfo {
+                        self.state.plateInfoRequested.insert(plateNum)
+                    }
                     self.showPreparedMeshScene(prepared, initialPlateIndex: initialIdx)
                 }
             } catch {
@@ -772,19 +889,28 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     private func replaceOverlayWithError(overlay: NSView, error: Error) {
         overlay.removeFromSuperview()
         let container = NSVisualEffectView()
-        container.material = .hudWindow
-        container.blendingMode = .withinWindow
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            container.material = .windowBackground
+            container.blendingMode = .behindWindow
+        } else {
+            container.material = .hudWindow
+            container.blendingMode = .withinWindow
+        }
         container.state = .active
         container.wantsLayer = true
         container.layer?.cornerRadius = 6
         container.translatesAutoresizingMaskIntoConstraints = false
 
+        let detail = UntrustedTextSanitizer.singleLine(error.localizedDescription, maxScalars: 120)
         let label = NSTextField(labelWithString: String(
             format: String(localized: "Failed to load 3D — %@"),
-            error.localizedDescription
+            detail
         ))
         label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         label.textColor = .labelColor
+        label.maximumNumberOfLines = 2
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(label)
         view.addSubview(container)
@@ -793,6 +919,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
             label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
             label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+            container.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 10),
             container.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             container.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
         ])
@@ -822,16 +949,90 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         return scnView
     }
 
-    private func makePinnedHUD() -> HUDOverlay {
+    private func installOverlayChrome(configureHUD: (HUDOverlay) -> Void) {
+        let help = NSButton()
+        help.title = "?"
+        help.bezelStyle = .circular
+        help.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+        help.target = self
+        help.action = #selector(helpBadgeTapped)
+        help.translatesAutoresizingMaskIntoConstraints = false
+        help.toolTip = String(localized: "Keyboard shortcuts")
+        help.setAccessibilityLabel(String(localized: "Keyboard shortcuts"))
+        view.addSubview(help)
+        helpBadgeButton = help
+
+        let info = NSButton()
+        info.title = "i"
+        info.bezelStyle = .circular
+        info.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+        info.target = self
+        info.action = #selector(infoBadgeTapped)
+        info.translatesAutoresizingMaskIntoConstraints = false
+        info.toolTip = String(localized: "Show info")
+        info.setAccessibilityLabel(String(localized: "Show info"))
+        view.addSubview(info)
+        infoBadgeButton = info
+
         let hud = HUDOverlay()
         hud.translatesAutoresizingMaskIntoConstraints = false
         hud.onClose = { [weak self] in self?.toggleHUD() }
+        configureHUD(hud)
         view.addSubview(hud)
+        hudView = hud
+
         NSLayoutConstraint.activate([
+            help.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            help.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
+            help.widthAnchor.constraint(equalToConstant: 22),
+            help.heightAnchor.constraint(equalToConstant: 22),
+
+            info.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            info.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
+            info.widthAnchor.constraint(equalToConstant: 22),
+            info.heightAnchor.constraint(equalToConstant: 22),
+
             hud.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
             hud.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            hud.trailingAnchor.constraint(lessThanOrEqualTo: help.leadingAnchor, constant: -8),
+            hud.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -46),
         ])
-        return hud
+
+        applyHUDVisibility(animated: false)
+    }
+
+    @objc private func infoBadgeTapped() {
+        toggleHUD()
+    }
+
+    private func targetPreviewMaxPixelSize() -> Int {
+        let scale = view.window?.backingScaleFactor ?? view.window?.screen?.backingScaleFactor ?? 2.0
+        let w = view.bounds.width
+        let h = view.bounds.height
+        let raw = max(w, h) * scale
+        let fallback: CGFloat = w < 1 || h < 1 ? 2560 : raw
+        return Int(min(4096, max(512, fallback.rounded())))
+    }
+
+    private func cachePlateImage(_ image: NSImage, at index: Int) {
+        state.plateImagesByIndex[index] = image
+        while state.plateImagesByIndex.count > 16 {
+            guard let key = state.plateImagesByIndex.keys.first else { break }
+            state.plateImagesByIndex.removeValue(forKey: key)
+        }
+    }
+
+    private func cachePreparedScene(_ prepared: PreparedMeshScene, at index: Int) {
+        state.preparedPlateScenes[index] = prepared
+        while state.preparedPlateScenes.count > 4 {
+            guard let key = state.preparedPlateScenes.keys.first else { break }
+            state.preparedPlateScenes.removeValue(forKey: key)
+        }
+    }
+
+    private func requestPlateInfoIfNeeded() {
+        guard isHUDVisible else { return }
+        requestPlateInfo(plateNumber: currentPlateNumber)
     }
 
     private func showPreparedMeshScene(_ prepared: PreparedMeshScene, initialPlateIndex: Int = 0) {
@@ -847,13 +1048,12 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         let scnView = makeConfiguredSceneView(scene: prepared.scene)
         self.scnView = scnView
 
-        let hud = makePinnedHUD()
-        hudView = hud
-        state.hudStats = prepared.stats
-        hud.update(stats: prepared.stats)
-        requestPlateInfo(plateNumber: currentPlateNumber)
-
-        addHelpBadge()
+        cachePreparedScene(prepared, at: initialPlateIndex)
+        installOverlayChrome { hud in
+            state.hudStats = prepared.stats
+            hud.update(stats: prepared.stats)
+        }
+        requestPlateInfoIfNeeded()
 
         if state.meshPlates.count > 1 {
             showPlateLabel()
@@ -867,13 +1067,43 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     /// Rebuilds the active 3D scene to show `currentPlateIndex`'s geometry, preserving
     /// bed-grid and axis-gizmo toggle states across plates.
     private func rebuildPlateScene() {
-        guard let mesh = state.loadedMesh, let scnView, state.meshPlates.count > 1,
-              let prepared = try? Self.prepareMeshScene(
-                  from: mesh,
-                  plateIndex: state.currentPlateIndex,
-                  fileSize: state.fileSizeBytes,
-                  bambuPlate: state.plateInfoByNumber[currentPlateNumber]
-              ) else { return }
+        guard let mesh = state.loadedMesh, let scnView, state.meshPlates.count > 1 else { return }
+        let plateIndex = state.currentPlateIndex
+        if let prepared = state.preparedPlateScenes[plateIndex] {
+            applyPreparedPlateScene(prepared, to: scnView)
+            requestPlateInfoIfNeeded()
+            return
+        }
+
+        plateSwitchCancellation?.cancel()
+        let cancellation = ParseCancellation()
+        plateSwitchCancellation = cancellation
+        plateSwitchGeneration += 1
+        let generation = plateSwitchGeneration
+        let fileSize = state.fileSizeBytes
+        let bambuPlate = state.plateInfoByNumber[currentPlateNumber]
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let prepared = try? Self.prepareMeshScene(
+                from: mesh,
+                plateIndex: plateIndex,
+                fileSize: fileSize,
+                bambuPlate: bambuPlate,
+                cancellation: cancellation
+            ) else { return }
+            DispatchQueue.main.async {
+                guard self.plateSwitchGeneration == generation,
+                      self.state.currentPlateIndex == plateIndex,
+                      let scnView = self.scnView
+                else { return }
+                self.cachePreparedScene(prepared, at: plateIndex)
+                self.applyPreparedPlateScene(prepared, to: scnView)
+                self.requestPlateInfoIfNeeded()
+            }
+        }
+    }
+
+    private func applyPreparedPlateScene(_ prepared: PreparedMeshScene, to scnView: ZoomSCNView) {
         state.activeMeshBounds = prepared.displayBounds
         state.defaultCameraPosition = prepared.scene.rootNode
             .childNode(withName: "camera", recursively: true)?.position
@@ -891,7 +1121,6 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         }
         state.hudStats = prepared.stats
         hudView?.update(stats: prepared.stats)
-        requestPlateInfo(plateNumber: currentPlateNumber)
     }
 
     private func showImage(_ image: NSImage) {
@@ -918,12 +1147,18 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     private func requestPlateInfo(plateNumber: Int) {
         guard let session = archiveSession, state.plateInfoRequested.insert(plateNumber).inserted else { return }
-        session.async { archive in
-            guard let archive,
-                  let info = ThreeMFExtractor.extractPlateInfo(plateIndex: plateNumber, from: archive)
-            else { return }
-            DispatchQueue.main.async {
-                guard self.archiveSession === session else { return }
+        session.async { [weak self] archive in
+            guard let archive else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.archiveSession === session else { return }
+                    self.state.plateInfoRequested.remove(plateNumber)
+                }
+                return
+            }
+            let info = ThreeMFExtractor.extractPlateInfo(plateIndex: plateNumber, from: archive)
+            guard let info else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.archiveSession === session else { return }
                 self.state.plateInfoByNumber[plateNumber] = info
                 guard self.currentPlateNumber == plateNumber else { return }
                 if let stats = self.state.hudStats {
@@ -951,36 +1186,56 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         }
     }
 
-    private func fadeOutHUD() {
+    private func applyHUDVisibility(animated: Bool) {
         guard let hud = hudView else { return }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.4
-            hud.animator().alphaValue = 0
-        }
-    }
+        hudAnimationGeneration += 1
+        let gen = hudAnimationGeneration
 
-    private func fadeInHUD() {
-        guard let hud = hudView else { return }
-        hud.alphaValue = 0
-        hud.isHidden = false
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.2
-            hud.animator().alphaValue = 1
+        infoBadgeButton?.isHidden = isHUDVisible
+        hud.isAcceptingHits = isHUDVisible
+
+        if isHUDVisible {
+            hud.isHidden = false
+            hud.flushPendingStats()
+            requestPlateInfoIfNeeded()
+        }
+
+        let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !shouldAnimate {
+            hud.isHidden = !isHUDVisible
+            hud.alphaValue = isHUDVisible ? 1 : 0
+            return
+        }
+
+        if isHUDVisible {
+            hud.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                hud.animator().alphaValue = 1
+            }
+        } else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                hud.animator().alphaValue = 0
+            } completionHandler: { [weak self, weak hud] in
+                Task { @MainActor [weak self, weak hud] in
+                    guard let self, self.hudAnimationGeneration == gen, !self.isHUDVisible else { return }
+                    hud?.isHidden = true
+                }
+            }
         }
     }
 
     private func toggleHUD() {
-        guard let hud = hudView else { return }
-        if hud.alphaValue < 0.5 {
-            fadeInHUD()
-        } else {
-            fadeOutHUD()
-        }
+        guard hudView != nil else { return }
+        isHUDVisible.toggle()
+        userDefaults.set(isHUDVisible, forKey: Self.showsInfoHUDDefaultsKey)
+        applyHUDVisibility(animated: true)
     }
 
     // MARK: - Key handling (called from ZoomSCNView)
 
-    fileprivate func handleSceneKeyDown(event: NSEvent) -> Bool {
+    func handleSceneKeyDown(event: NSEvent) -> Bool {
         if handleRootKeyDown(event: event) {
             return true
         }
@@ -1036,7 +1291,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         if let bbox = state.activeMeshBounds {
             let dims = bbox.max - bbox.min
             let maxDim = max(dims.x, max(dims.y, dims.z))
-            guard maxDim > 0 else { return simd_float3(1, 1, 1) }
+            guard maxDim.isFinite, maxDim >= 1e-6 else { return simd_float3(1, 1, 1) }
             let scale: Float = 2.0 / maxDim
             return simd_float3(dims.x, dims.z, dims.y) * (0.5 * scale)
         }
@@ -1068,10 +1323,12 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             let dist = max(0.25, Double(simd_length(cameraNode.simdWorldPosition)))
             let halfFOV = Double(camera.fieldOfView) * .pi / 360.0
             let matchedScale = dist * tan(halfFOV)
-            camera.orthographicScale = min(
-                max(matchedScale, ZoomSCNView.minOrthoScale),
-                ZoomSCNView.maxOrthoScale
-            )
+            if matchedScale.isFinite {
+                camera.orthographicScale = min(
+                    max(matchedScale, ZoomSCNView.minOrthoScale),
+                    ZoomSCNView.maxOrthoScale
+                )
+            }
         }
         camera.usesOrthographicProjection = nextOrtho
     }
@@ -1108,24 +1365,6 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     // MARK: - Toggleable scene helpers and help overlay
 
-    private func addHelpBadge() {
-        let button = NSButton()
-        button.title = "?"
-        button.bezelStyle = .circular
-        button.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
-        button.target = self
-        button.action = #selector(helpBadgeTapped)
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.toolTip = String(localized: "Keyboard shortcuts")
-        view.addSubview(button)
-        NSLayoutConstraint.activate([
-            button.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
-            button.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
-            button.widthAnchor.constraint(equalToConstant: 22),
-            button.heightAnchor.constraint(equalToConstant: 22),
-        ])
-    }
-
     @objc private func helpBadgeTapped() {
         toggleHelp()
     }
@@ -1143,9 +1382,17 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         let help = HelpOverlay()
         help.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(help)
+        let centerX = help.centerXAnchor.constraint(equalTo: view.centerXAnchor)
+        let centerY = help.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        centerX.priority = .defaultHigh
+        centerY.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            help.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            help.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            centerX,
+            centerY,
+            help.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 10),
+            help.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -10),
+            help.topAnchor.constraint(greaterThanOrEqualTo: view.topAnchor, constant: 10),
+            help.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -10),
         ])
         let click = NSClickGestureRecognizer(target: self, action: #selector(dismissHelpIfOutside(_:)))
         click.delaysPrimaryMouseButtonEvents = false
@@ -1157,6 +1404,13 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     @objc private func dismissHelpIfOutside(_ recognizer: NSClickGestureRecognizer) {
         guard let help = helpView else { return }
+        let pointInView = recognizer.location(in: view)
+        if let badge = helpBadgeButton {
+            let pointInBadge = badge.convert(pointInView, from: view)
+            if badge.bounds.contains(pointInBadge) {
+                return
+            }
+        }
         let point = recognizer.location(in: help)
         if !help.bounds.contains(point) {
             help.removeFromSuperview()

@@ -57,13 +57,35 @@ public enum SafePNGValidator {
     /// Validates the PNG, then decodes it eagerly with its longest edge at most `maxPixelSize`
     /// so the full-resolution bitmap is never allocated. Smaller images are not upscaled.
     public static func cgImage(fromPNG data: Data, maxPixelSize: Int) -> CGImage? {
-        guard maxPixelSize > 0, let source = try? validatedSource(data) else { return nil }
+        guard let image = try? decodeValidatedCGImage(from: data, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        return image
+    }
+
+    /// Single ImageIO pass: dimension validation plus scaled decode.
+    static func validatedPNGAndCGImage(
+        from data: Data,
+        maxPixelSize: Int
+    ) throws -> (pngData: Data, image: CGImage) {
+        let image = try decodeValidatedCGImage(from: data, maxPixelSize: maxPixelSize)
+        return (data, image)
+    }
+
+    static func decodeValidatedCGImage(from data: Data, maxPixelSize: Int) throws -> CGImage {
+        guard maxPixelSize > 0 else {
+            throw ValidationError.invalidImage
+        }
+        let source = try validatedSource(data)
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
         ] as CFDictionary
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
+            throw ValidationError.invalidImage
+        }
+        return image
     }
 }

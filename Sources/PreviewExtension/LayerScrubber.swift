@@ -58,6 +58,7 @@ final class LayerScrubber: NSVisualEffectView {
         slider.isContinuous = true
         slider.target = self
         slider.action = #selector(sliderChanged(_:))
+        slider.setAccessibilityLabel(String(localized: "Layer"))
         slider.translatesAutoresizingMaskIntoConstraints = false
 
         label.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
@@ -71,6 +72,7 @@ final class LayerScrubber: NSVisualEffectView {
         modeButton.target = self
         modeButton.action = #selector(modeButtonTapped)
         modeButton.toolTip = String(localized: "Toggle single-layer vs cumulative view (L)")
+        modeButton.setAccessibilityLabel(String(localized: "Toggle single-layer vs cumulative view (L)"))
         modeButton.setContentHuggingPriority(.required, for: .horizontal)
         modeButton.translatesAutoresizingMaskIntoConstraints = false
         updateModeButton()
