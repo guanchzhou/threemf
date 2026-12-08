@@ -57,7 +57,9 @@ final class HUDOverlay: NSVisualEffectView {
 
     var isAcceptingHits = true
 
-    var closeButtonForTesting: NSButton { closeButton }
+    var closeButtonForTesting: NSButton {
+        closeButton
+    }
 
     var displayedText: String {
         if needsRender {

@@ -202,13 +202,33 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         super.init(coder: coder)
     }
 
-    var currentHUDView: HUDOverlay? { hudView }
-    var currentHelpBadgeButton: NSButton? { helpBadgeButton }
-    var currentHelpView: HelpOverlay? { helpView }
-    var currentSceneView: ZoomSCNView? { scnView }
-    var currentPlateImageView: NSImageView? { plateImageView }
-    var currentPlateLabel: NSTextField? { plateLabel }
-    var currentShow3DButton: Show3DButton? { show3DButton }
+    var currentHUDView: HUDOverlay? {
+        hudView
+    }
+
+    var currentHelpBadgeButton: NSButton? {
+        helpBadgeButton
+    }
+
+    var currentHelpView: HelpOverlay? {
+        helpView
+    }
+
+    var currentSceneView: ZoomSCNView? {
+        scnView
+    }
+
+    var currentPlateImageView: NSImageView? {
+        plateImageView
+    }
+
+    var currentPlateLabel: NSTextField? {
+        plateLabel
+    }
+
+    var currentShow3DButton: Show3DButton? {
+        show3DButton
+    }
 
     override func loadView() {
         let v = KeyableView()

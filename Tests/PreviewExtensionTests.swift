@@ -316,7 +316,9 @@ final class PreviewExtensionTests: XCTestCase {
     private func waitUntil(timeout: TimeInterval = 5, _ predicate: () -> Bool) async {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if predicate() { return }
+            if predicate() {
+                return
+            }
             try? await Task.sleep(for: .milliseconds(10))
         }
         XCTFail("condition not met within \(timeout)s")

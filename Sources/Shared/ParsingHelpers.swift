@@ -160,12 +160,24 @@ enum XMLEntityDecoder {
     }
 
     private static func isLegalXMLCharacter(_ cp: UInt32) -> Bool {
-        if cp == 0x09 || cp == 0x0A || cp == 0x0D { return true }
-        if cp < 0x20 { return false }
-        if cp >= 0x7F, cp <= 0x9F { return false }
-        if cp >= 0xFDD0, cp <= 0xFDEF { return false }
-        if (cp & 0xFFFE) == 0xFFFE { return false }
-        if isBiDiFormatControl(cp) { return false }
+        if cp == 0x09 || cp == 0x0A || cp == 0x0D {
+            return true
+        }
+        if cp < 0x20 {
+            return false
+        }
+        if cp >= 0x7F, cp <= 0x9F {
+            return false
+        }
+        if cp >= 0xFDD0, cp <= 0xFDEF {
+            return false
+        }
+        if (cp & 0xFFFE) == 0xFFFE {
+            return false
+        }
+        if isBiDiFormatControl(cp) {
+            return false
+        }
         return true
     }
 
@@ -184,7 +196,9 @@ enum XMLEntityDecoder {
 /// Strips control/BiDi noise and collapses whitespace for untrusted display strings.
 public enum UntrustedTextSanitizer {
     public static func singleLine(_ input: String, maxScalars: Int = 256) -> String {
-        if input.isEmpty || maxScalars <= 0 { return "" }
+        if input.isEmpty || maxScalars <= 0 {
+            return ""
+        }
 
         var out = String()
         out.reserveCapacity(min(input.utf8.count, maxScalars * 4))
@@ -193,7 +207,9 @@ public enum UntrustedTextSanitizer {
         var scalars = input.unicodeScalars.makeIterator()
 
         while let scalar = scalars.next() {
-            if isDroppedScalar(scalar) { continue }
+            if isDroppedScalar(scalar) {
+                continue
+            }
 
             if isCollapsibleWhitespace(scalar) {
                 pendingSpace = keptCount > 0
@@ -201,7 +217,9 @@ public enum UntrustedTextSanitizer {
             }
 
             if keptCount == maxScalars {
-                if out.last == " " { out.removeLast() }
+                if out.last == " " {
+                    out.removeLast()
+                }
                 out.append("\u{2026}")
                 break
             }
@@ -226,7 +244,9 @@ public enum UntrustedTextSanitizer {
             }
         }
 
-        if out.last == " " { out.removeLast() }
+        if out.last == " " {
+            out.removeLast()
+        }
         return out
     }
 
@@ -236,11 +256,21 @@ public enum UntrustedTextSanitizer {
 
     private static func isDroppedScalar(_ scalar: Unicode.Scalar) -> Bool {
         let v = scalar.value
-        if v <= 0x08 { return true }
-        if v == 0x0B || v == 0x0C { return true }
-        if v >= 0x0E, v <= 0x1F { return true }
-        if v >= 0x7F, v <= 0x9F { return true }
-        if v == 0xFEFF { return true }
+        if v <= 0x08 {
+            return true
+        }
+        if v == 0x0B || v == 0x0C {
+            return true
+        }
+        if v >= 0x0E, v <= 0x1F {
+            return true
+        }
+        if v >= 0x7F, v <= 0x9F {
+            return true
+        }
+        if v == 0xFEFF {
+            return true
+        }
         return isBiDiFormatControlScalar(v)
     }
 
@@ -266,8 +296,12 @@ public enum UntrustedTextSanitizer {
 
     private static func hasMoreNonWhitespaceAhead(scalars: inout String.UnicodeScalarView.Iterator) -> Bool {
         while let scalar = scalars.next() {
-            if isDroppedScalar(scalar) { continue }
-            if isCollapsibleWhitespace(scalar) { continue }
+            if isDroppedScalar(scalar) {
+                continue
+            }
+            if isCollapsibleWhitespace(scalar) {
+                continue
+            }
             return true
         }
         return false
