@@ -17,18 +17,21 @@ class Show3DButton: NSButton {
         bezelStyle = .push
         setButtonType(.momentaryPushIn)
         font = .systemFont(ofSize: NSFont.systemFontSize)
+        toolTip = String(localized: "Load interactive 3D model (Return)")
     }
 }
 
 /// Determinate progress indicator shown while a 3MF mesh is being parsed and rendered.
-class LoadingOverlay: NSView {
+final class LoadingOverlay: NSVisualEffectView {
     private let progressBar = NSProgressIndicator()
     private let label = NSTextField(labelWithString: "")
 
     var progress: Double = 0 {
         didSet {
-            progressBar.doubleValue = progress * 100
-            let pct = Int(progress * 100)
+            guard progress.isFinite else { return }
+            let clamped = min(1.0, max(0.0, progress))
+            progressBar.doubleValue = clamped * 100
+            let pct = Int(clamped * 100)
             label.stringValue = String(
                 format: String(localized: "Loading 3D… %d%%"),
                 pct
@@ -36,8 +39,8 @@ class LoadingOverlay: NSView {
         }
     }
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
         setup()
     }
 
@@ -47,6 +50,18 @@ class LoadingOverlay: NSView {
     }
 
     private func setup() {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            material = .windowBackground
+            blendingMode = .behindWindow
+        } else {
+            material = .hudWindow
+            blendingMode = .withinWindow
+        }
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+
         progressBar.style = .bar
         progressBar.isIndeterminate = false
         progressBar.minValue = 0

@@ -24,25 +24,40 @@ private final class HostPreviewModel: ObservableObject {
     @Published var previewError: String?
     @Published var isLoading = false
 
+    private var loadTask: Task<Void, Never>?
+    private var loadGeneration = 0
+
     func closePreview() {
+        loadTask?.cancel()
+        loadTask = nil
         previewScene = nil
         previewSummary = nil
+        previewError = nil
+        isLoading = false
     }
 
     func loadPreview(from url: URL) {
+        loadTask?.cancel()
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
         previewError = nil
-        Task {
+        loadTask = Task {
             do {
                 let built = try await Task.detached(priority: .userInitiated) {
                     try Self.buildSceneOffMain(from: url)
                 }.value
+                guard !Task.isCancelled, generation == loadGeneration else { return }
                 isLoading = false
                 previewScene = built.box.scene
                 previewSummary = built.summary
             } catch {
+                guard !Task.isCancelled, generation == loadGeneration else { return }
                 isLoading = false
-                previewError = error.localizedDescription
+                previewError = UntrustedTextSanitizer.singleLine(
+                    error.localizedDescription,
+                    maxScalars: 160
+                )
             }
         }
     }
@@ -67,14 +82,31 @@ private final class HostPreviewModel: ObservableObject {
                 computesNormals: false
             )
             var displayMesh = fullMesh.plates.count > 1 ? fullMesh.submesh(plateIndex: 0) : fullMesh
+            if fullMesh.plates.count > 1, displayMesh.indices.isEmpty {
+                if let fallbackIdx = (0 ..< fullMesh.plates.count).first(where: {
+                    !fullMesh.submesh(plateIndex: $0).indices.isEmpty
+                }) {
+                    displayMesh = fullMesh.submesh(plateIndex: fallbackIdx)
+                } else {
+                    displayMesh = fullMesh
+                }
+            }
             try displayMesh.computeNormals()
             scene = SceneBuilder.buildScene(from: displayMesh)
+            let fileName = UntrustedTextSanitizer.singleLine(url.lastPathComponent, maxScalars: 120)
             let plateNote = fullMesh.plates.count > 1 ? " · Plate 1/\(fullMesh.plates.count)" : ""
-            summary = "\(url.lastPathComponent)\(plateNote) · \((displayMesh.indices.count / 3).formatted()) tris"
+            summary = UntrustedTextSanitizer.singleLine(
+                "\(fileName)\(plateNote) · \((displayMesh.indices.count / 3).formatted()) tris",
+                maxScalars: 120
+            )
         case "stl":
             let mesh = try STLParser.parseMesh(from: url, limits: .quickLook)
             scene = SceneBuilder.buildScene(from: mesh)
-            summary = "\(url.lastPathComponent) · \((mesh.indices.count / 3).formatted()) tris"
+            let fileName = UntrustedTextSanitizer.singleLine(url.lastPathComponent, maxScalars: 120)
+            summary = UntrustedTextSanitizer.singleLine(
+                "\(fileName) · \((mesh.indices.count / 3).formatted()) tris",
+                maxScalars: 120
+            )
         case "gcode":
             let toolpath = try GCodeParser.parse(
                 from: url,
@@ -82,7 +114,11 @@ private final class HostPreviewModel: ObservableObject {
                 outputSegmentBudget: ResourceLimits.quickLook.previewGCodeSegments
             )
             scene = ToolpathSceneBuilder.buildScene(from: toolpath)
-            summary = "\(url.lastPathComponent) · \(toolpath.layerCount.formatted()) layers"
+            let fileName = UntrustedTextSanitizer.singleLine(url.lastPathComponent, maxScalars: 120)
+            summary = UntrustedTextSanitizer.singleLine(
+                "\(fileName) · \(toolpath.layerCount.formatted()) layers",
+                maxScalars: 120
+            )
         default:
             throw PreviewLoadError.unsupported
         }
@@ -122,6 +158,8 @@ private struct HostStatusView: View {
                         if let previewSummary = model.previewSummary {
                             Text(previewSummary)
                                 .font(.system(.caption, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(.ultraThinMaterial, in: Capsule())

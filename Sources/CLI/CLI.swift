@@ -30,23 +30,24 @@ enum CLIError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .unsupportedFormat(ext):
-            "Unsupported file format: \(ext.isEmpty ? "(no extension)" : ".\(ext)") (expected .3mf, .stl, or .gcode)"
+            let safe = UntrustedTextSanitizer.terminalSafe(ext)
+            return "Unsupported file format: \(safe.isEmpty ? "(no extension)" : ".\(safe)") (expected .3mf, .stl, or .gcode)"
         case let .fileNotFound(path):
-            "File not found: \(path)"
+            return "File not found: \(UntrustedTextSanitizer.terminalSafe(path))"
         case let .invalidSize(detail):
-            "Invalid --size value: \(detail)"
+            return "Invalid --size value: \(UntrustedTextSanitizer.terminalSafe(detail))"
         case let .invalidPlate(detail):
-            "Invalid --plate value: \(detail)"
+            return "Invalid --plate value: \(UntrustedTextSanitizer.terminalSafe(detail))"
         case let .invalidBatchAction(action):
-            "Unknown batch action: \(action) (expected 'info' or 'validate')"
+            return "Unknown batch action: \(UntrustedTextSanitizer.terminalSafe(action)) (expected 'info' or 'validate')"
         case let .invalidArguments(detail):
-            detail
+            return UntrustedTextSanitizer.terminalSafe(detail)
         case .batchValidationFailed:
-            "One or more files failed validation"
+            return "One or more files failed validation"
         case .thumbnailEncodingFailed:
-            "Failed to encode thumbnail PNG"
+            return "Failed to encode thumbnail PNG"
         case .rendererCreationFailed:
-            "Failed to create SceneKit renderer"
+            return "Failed to create SceneKit renderer"
         }
     }
 }
@@ -294,7 +295,10 @@ enum CLI {
             return (encodeInfoErrorLine(fileName: file.lastPathComponent, message: "UTF-8 encode failed"), true)
         } catch {
             return (
-                encodeInfoErrorLine(fileName: file.lastPathComponent, message: error.localizedDescription),
+                encodeInfoErrorLine(
+                    fileName: file.lastPathComponent,
+                    message: UntrustedTextSanitizer.terminalSafe(error.localizedDescription)
+                ),
                 true
             )
         }
@@ -325,9 +329,12 @@ enum CLI {
             case .threemf, .stl:
                 _ = try loadMesh(from: file, format: format, computesNormals: false, decodesColors: false)
             }
-            return ("PASS \(file.lastPathComponent)", false)
+            let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
+            return ("PASS \(name)", false)
         } catch {
-            return ("FAIL \(file.lastPathComponent): \(error.localizedDescription)", true)
+            let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
+            let msg = UntrustedTextSanitizer.terminalSafe(error.localizedDescription)
+            return ("FAIL \(name): \(msg)", true)
         }
     }
 
@@ -339,16 +346,18 @@ enum CLI {
             switch format {
             case .gcode:
                 let toolpath = try GCodeParser.parse(from: file, outputSegmentBudget: 0, computesStatistics: false)
+                let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
                 payload = """
-                PASS \(file.lastPathComponent)
+                PASS \(name)
                   format: \(format.rawValue)
                   layers: \(toolpath.layerCount)
                   segments: \(toolpath.totalSegmentCount)
                 """
             case .threemf, .stl:
                 let mesh = try loadMesh(from: file, format: format, computesNormals: false, decodesColors: false)
+                let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
                 payload = """
-                PASS \(file.lastPathComponent)
+                PASS \(name)
                   format: \(format.rawValue)
                   triangles: \(mesh.indices.count / 3)
                   vertices: \(mesh.vertices.count)
@@ -356,8 +365,10 @@ enum CLI {
             }
             FileHandle.standardOutput.write(Data("\(payload)\n".utf8))
         } catch {
+            let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
+            let msg = UntrustedTextSanitizer.terminalSafe(error.localizedDescription)
             FileHandle.standardError.write(
-                Data("FAIL \(file.lastPathComponent): \(error.localizedDescription)\n".utf8)
+                Data("FAIL \(name): \(msg)\n".utf8)
             )
             throw error
         }
@@ -471,8 +482,7 @@ enum CLI {
 
         let cacheExtraKey = "size=\(size):plate=\(plate ?? 0)"
         if useCache,
-           let cached = ThumbnailCache.cachedThumbnail(for: input, extraKey: cacheExtraKey),
-           (try? SafePNGValidator.validatePNGData(cached)) != nil
+           let cached = ThumbnailCache.cachedValidatedPNG(for: input, extraKey: cacheExtraKey)
         {
             try cached.write(to: output, options: .atomic)
             return

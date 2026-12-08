@@ -90,9 +90,15 @@ final class FinderSyncExtension: FIFinderSync {
               let urls = FIFinderSyncController.default().selectedItemURLs(),
               !urls.isEmpty
         else { return }
-        log.debug("Opening \(urls.count) item(s) in \(appURL.lastPathComponent, privacy: .public)")
+        let filtered = urls.filter { url in
+            let ext = url.pathExtension.lowercased()
+            return ext == "3mf" || ext == "stl" || ext == "gcode"
+        }
+        let capped = Array(filtered.prefix(20))
+        guard !capped.isEmpty else { return }
+        log.debug("Opening \(capped.count) item(s) in \(appURL.lastPathComponent, privacy: .public)")
         let config = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: config) { app, error in
+        NSWorkspace.shared.open(capped, withApplicationAt: appURL, configuration: config) { app, error in
             if let error {
                 log.error("openInSlicer failed: \(error.localizedDescription, privacy: .public)")
             } else if let app {
@@ -101,14 +107,38 @@ final class FinderSyncExtension: FIFinderSync {
         }
     }
 
-    private static func discoverInstalledSlicers() -> [Slicer] {
-        let userApps = FileManager.default.homeDirectoryForCurrentUser
+    private static var realUserHomeDirectory: URL {
+        if let dir = getpwuid(getuid())?.pointee.pw_dir {
+            return URL(fileURLWithPath: String(cString: dir), isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    private static func isTrustedApplicationLocation(_ url: URL) -> Bool {
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let homeApps = realUserHomeDirectory
             .appendingPathComponent("Applications", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        let allowedRoots = [
+            "/Applications",
+            "/System/Applications",
+            homeApps,
+        ]
+        return allowedRoots.contains { root in
+            path == root || path.hasPrefix(root + "/")
+        }
+    }
+
+    private static func discoverInstalledSlicers() -> [Slicer] {
+        let userApps = realUserHomeDirectory.appendingPathComponent("Applications", isDirectory: true)
         let searchRoots = [URL(fileURLWithPath: "/Applications", isDirectory: true), userApps]
 
         return candidates.compactMap { candidate in
             for bundleID in candidate.bundleIdentifiers {
-                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+                   isTrustedApplicationLocation(url)
+                {
                     return Slicer(name: candidate.name, url: url)
                 }
             }
@@ -127,7 +157,7 @@ final class FinderSyncExtension: FIFinderSync {
     /// Home directory plus locally attached volumes (USB, external SSDs). Network
     /// mounts are excluded via `volumeIsLocalKey`.
     private static func watchedDirectories() -> Set<URL> {
-        var urls: Set<URL> = [FileManager.default.homeDirectoryForCurrentUser]
+        var urls: Set<URL> = [realUserHomeDirectory]
         let volumes = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: [.volumeIsLocalKey],
             options: [.skipHiddenVolumes]

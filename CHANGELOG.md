@@ -4,6 +4,18 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 
 ## [Unreleased]
 
+### Added
+- **Quick Look info HUD hidden by default (#36)**: fresh previews start with the translucent info overlay dismissed; the `i` badge toggles the HUD, persists visibility in `showsInfoHUD`, and mirrors the same state when switching files or loading 3D from a plate thumbnail. The HUD `×` close button, `i` keyboard shortcut, `?` help overlay, and `Escape` to dismiss help ship with VoiceOver labels, Reduce Motion–respecting fades, and a compact layout that fits the 240×240 Finder Preview pane.
+
+### Changed
+- **Preview extension localization**: `Localizable.xcstrings` adds Quick Look HUD and help accessibility strings (`Show info`, `Hide info`, `Model info`, `Toggle info HUD`, `Keyboard shortcuts`).
+
+### Security
+- **Archive and parser hardening**: `ThreeMFArchive` opens regular files with POSIX `O_NONBLOCK` and `S_IFREG`; model XML `encoding=` is allowlisted (blocking UTF-7); `NSXMLFallbackDelegate` enforces depth/element/text bounds; `GCodeParser` honors `maxGCodeSegments` while downsampling G2/G3 arcs; `UntrustedTextSanitizer` scrubs HUD, Spotlight, and CLI terminal output; `ThumbnailCache` keys symlink-resolved paths with a 128-bit SHA-256 prefix; `FinderSync` allowlists `/Applications` and the real `pw_dir`; App Intents use security-scoped URLs with a 15s timeout; and `FastFloatParser` maps `0e309`-style inputs to finite `0.0` instead of `NaN`.
+
+### Performance
+- **Quick Look and mesh throughput**: deferred Bambu plate JSON while the HUD is hidden; viewport-scaled PNG decode and off-main-thread plate switching; pre-indexed PNG entries in `ThreeMFArchive`; lazy material/paint arrays and in-place vertex transforms in `ThreeMFMeshParser`; `memchr` line/DTD scanning; flat `[UInt32]` submesh remap and single-buffer parallel `computeNormals`; and a 2,048-bucket `ToolpathSceneBuilder` scene graph with single-geometry top-down thumbnails.
+
 ## [1.7.1] - 2026-12-01
 
 ### Fixed

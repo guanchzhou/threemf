@@ -32,7 +32,7 @@ class ZoomSCNView: SCNView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard let camera = pointOfView?.camera else {
+        guard let camera = pointOfView?.camera, event.scrollingDeltaY.isFinite else {
             super.scrollWheel(with: event)
             return
         }
@@ -50,7 +50,7 @@ class ZoomSCNView: SCNView {
     }
 
     override func magnify(with event: NSEvent) {
-        guard let camera = pointOfView?.camera else {
+        guard let camera = pointOfView?.camera, event.magnification.isFinite else {
             super.magnify(with: event)
             return
         }
@@ -82,7 +82,7 @@ class ZoomSCNView: SCNView {
         if let camera = cameraNode.camera, camera.usesOrthographicProjection {
             visibleHeight = Float(camera.orthographicScale * 2.0)
         } else {
-            let dist = max(0.25, simd_length(cameraNode.simdWorldPosition))
+            let dist = min(max(0.25, simd_length(cameraNode.simdWorldPosition)), 100.0)
             let fovRadians = Float(cameraNode.camera?.fieldOfView ?? 45) * .pi / 180
             visibleHeight = 2.0 * dist * tan(fovRadians * 0.5)
         }
@@ -94,6 +94,7 @@ class ZoomSCNView: SCNView {
         let right = cameraNode.simdWorldRight
         let up = cameraNode.simdWorldUp
         let translation = right * -dx + up * -dy
+        guard translation.x.isFinite, translation.y.isFinite, translation.z.isFinite else { return }
         cameraNode.simdWorldPosition += translation
     }
 

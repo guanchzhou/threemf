@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import SceneKit
 import simd
 import XCTest
 import ZIPFoundation
@@ -302,6 +304,149 @@ final class SecurityAndParserEdgeCaseTests: XCTestCase {
         XCTAssertEqual(toolpath.layerCount, 2)
         XCTAssertEqual(toolpath.boundingBox.min, simd_float3(-5, -10, 0))
         XCTAssertEqual(toolpath.boundingBox.max, simd_float3(15, 25, 0.4))
+    }
+
+    // MARK: - UntrustedTextSanitizer, FastFloatParser, XMLEntityDecoder
+
+    func testUntrustedTextSanitizer_stripsControlEscapesBiDiAndTruncates() {
+        let raw = "line\u{1B}[31mred\u{07}\u{202E}evil\nsecond"
+        let single = UntrustedTextSanitizer.singleLine(raw)
+        XCTAssertFalse(single.unicodeScalars.contains(where: { $0.value == 0x1B }))
+        XCTAssertFalse(single.unicodeScalars.contains(where: { $0.value == 0x07 }))
+        XCTAssertFalse(single.unicodeScalars.contains(where: { $0.value == 0x202E }))
+        XCTAssertFalse(single.contains("\n"))
+        XCTAssertTrue(single.contains("line"))
+        XCTAssertTrue(single.contains("red"))
+        XCTAssertTrue(single.contains("second"))
+
+        let long = String(repeating: "A", count: 400)
+        let truncated = UntrustedTextSanitizer.singleLine(long, maxScalars: 20)
+        XCTAssertTrue(truncated.hasSuffix("\u{2026}"))
+        XCTAssertLessThanOrEqual(truncated.count, 22)
+
+        let terminal = UntrustedTextSanitizer.terminalSafe("\u{1B}[1mOops\u{202E}X")
+        XCTAssertFalse(terminal.unicodeScalars.contains(where: { $0.value == 0x1B }))
+        XCTAssertFalse(terminal.unicodeScalars.contains(where: { $0.value == 0x202E }))
+    }
+
+    func testFastFloatParser_extremeExponentReturnsFiniteZero() {
+        func parse(_ text: String) -> Float {
+            let bytes = Array(text.utf8)
+            return bytes.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return Float(0) }
+                return FastFloatParser.parse(base: base, start: 0, end: buffer.count)
+            }
+        }
+        XCTAssertEqual(parse("0e309"), 0, accuracy: 0)
+        XCTAssertEqual(parse("-0e500"), 0, accuracy: 0)
+        XCTAssertTrue(parse("0e309").isFinite)
+    }
+
+    func testXMLEntityDecoder_rejectsControlAndBiDiNumericEntities() {
+        XCTAssertFalse(
+            XMLEntityDecoder.decode("before &#x1B; after").unicodeScalars.contains(where: { $0.value == 0x1B })
+        )
+        XCTAssertFalse(
+            XMLEntityDecoder.decode("&#x00;null").unicodeScalars.contains(where: { $0.value == 0x00 })
+        )
+        XCTAssertFalse(
+            XMLEntityDecoder.decode("&#x202E;reversed").unicodeScalars.contains(where: { $0.value == 0x202E })
+        )
+        XCTAssertEqual(XMLEntityDecoder.decode("safe &#38; ok"), "safe & ok")
+    }
+
+    func testThreeMFMeshParser_rejectsUTF7EncodingDeclarationBeforeXMLParser() throws {
+        let xml = """
+        <?xml version="1.0" encoding="UTF-7"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <resources />
+          <build />
+        </model>
+        """
+        let data = Data(xml.utf8)
+        XCTAssertFalse(ThreeMFMeshParser.isSafeXMLForFoundationParser(data))
+
+        let url = try makeArchive(entries: [("3D/3dmodel.model", data)])
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertThrowsError(try ThreeMFMeshParser.parseMesh(from: url)) { error in
+            XCTAssertEqual(error as? ThreeMFMeshParserError, .noMeshData)
+        }
+    }
+
+    func testGCodeParser_hugeArcRespectsSegmentBudgetAndCap() throws {
+        var limits = ResourceLimits.cli
+        limits.maxGCodeSegments = 2000
+        let gcode = """
+        G0 X100000 Y0 Z0.2 F600
+        G2 X100000 Y0 I-100000 J0 E1
+        """
+        let data = Data(gcode.utf8)
+
+        let downsampled = try GCodeParser.parse(
+            data: data,
+            limits: limits,
+            outputSegmentBudget: 1000,
+            computesStatistics: true
+        )
+        XCTAssertLessThanOrEqual(downsampled.segments.count, 1000)
+        XCTAssertLessThanOrEqual(downsampled.totalSegmentCount, limits.maxGCodeSegments)
+        XCTAssertTrue(downsampled.segments.allSatisfy(\.start.x.isFinite))
+
+        let zeroBudget = try GCodeParser.parse(
+            data: data,
+            limits: limits,
+            outputSegmentBudget: 0,
+            computesStatistics: false
+        )
+        XCTAssertTrue(zeroBudget.segments.isEmpty)
+        XCTAssertLessThanOrEqual(zeroBudget.totalSegmentCount, limits.maxGCodeSegments)
+    }
+
+    func testToolpathSceneBuilder_buckets5000LayersAndTogglesVisibility() throws {
+        var segments: [ToolpathSegment] = []
+        segments.reserveCapacity(5000)
+        for layer in 0 ..< 5000 {
+            let z = Float(layer) * 0.2
+            segments.append(
+                ToolpathSegment(
+                    start: simd_float3(0, 0, z),
+                    end: simd_float3(1, 0, z),
+                    extrudes: true,
+                    feedrate: 600,
+                    layerIndex: layer
+                )
+            )
+        }
+        let toolpath = ToolpathData(
+            segments: segments,
+            totalSegmentCount: segments.count,
+            layerCount: 5000
+        )
+        let scene = ToolpathSceneBuilder.buildScene(from: toolpath)
+        let modelNode = scene.rootNode.childNode(withName: "toolpath", recursively: false)
+        XCTAssertNotNil(modelNode)
+        let layerChildren = try XCTUnwrap(modelNode?.childNodes.filter { $0.name?.hasPrefix("layer-") == true })
+        XCTAssertLessThanOrEqual(layerChildren.count, ToolpathSceneBuilder.maxSceneLayerNodes)
+        XCTAssertGreaterThan(layerChildren.count, 1)
+
+        try ToolpathSceneBuilder.setVisibleLayers(range: 2500 ... 2500, on: XCTUnwrap(modelNode))
+        let visible = layerChildren.filter { !$0.isHidden }
+        XCTAssertFalse(visible.isEmpty)
+        XCTAssertTrue(visible.allSatisfy { !$0.isHidden })
+
+        try ToolpathSceneBuilder.setVisibleLayers(through: 100, on: XCTUnwrap(modelNode))
+        let cumulativeVisible = layerChildren.filter { !$0.isHidden }
+        XCTAssertFalse(cumulativeVisible.isEmpty)
+        XCTAssertLessThan(cumulativeVisible.count, layerChildren.count)
+    }
+
+    func testThreeMFArchive_rejectsFIFOWithoutBlocking() throws {
+        let fifoURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("archive-fifo-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: fifoURL) }
+        XCTAssertEqual(mkfifo(fifoURL.path, 0o600), 0)
+
+        XCTAssertThrowsError(try ThreeMFArchive(url: fifoURL))
     }
 
     // MARK: - Helpers

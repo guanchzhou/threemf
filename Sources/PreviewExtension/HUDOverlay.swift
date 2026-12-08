@@ -32,12 +32,49 @@ struct ToolpathHUDStats {
 }
 
 /// Translucent panel showing triangle/vertex/bbox/volume/file/metadata. Toggleable via `i`.
+@MainActor
 final class HUDOverlay: NSVisualEffectView {
+    private enum Content {
+        case mesh(HUDStats)
+        case plate(fileSize: Int64, plateNumber: Int, plateCount: Int, bambuPlate: BambuPlateInfo?)
+        case toolpath(ToolpathHUDStats)
+    }
+
+    private static let byteCountFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
     private let label = NSTextField(labelWithString: "")
     private let closeButton = NSButton()
 
+    private var pendingContent: Content?
+    private var needsRender = false
+
     /// Invoked when the user clicks the close (×) button. Wire to `toggleHUD`.
     var onClose: (() -> Void)?
+
+    var isAcceptingHits = true
+
+    var closeButtonForTesting: NSButton {
+        closeButton
+    }
+
+    var displayedText: String {
+        if needsRender {
+            renderContentNow()
+        }
+        return label.stringValue
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            if !isHidden, needsRender {
+                renderIfNeeded()
+            }
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -49,8 +86,14 @@ final class HUDOverlay: NSVisualEffectView {
         setup()
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, isAcceptingHits, alphaValue >= 0.05 else {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+
     private func setup() {
-        // Respect "Reduce transparency" — render a solid panel instead of the vibrancy effect.
         if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
             material = .windowBackground
             blendingMode = .behindWindow
@@ -63,10 +106,15 @@ final class HUDOverlay: NSVisualEffectView {
         layer?.cornerRadius = 8
         layer?.masksToBounds = true
 
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(String(localized: "Model info"))
+
         label.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         label.textColor = .labelColor
-        label.maximumNumberOfLines = 0
-        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 22
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
 
@@ -79,10 +127,13 @@ final class HUDOverlay: NSVisualEffectView {
         closeButton.action = #selector(handleClose)
         closeButton.setButtonType(.momentaryChange)
         closeButton.toolTip = String(localized: "Hide info")
+        closeButton.setAccessibilityLabel(String(localized: "Hide info"))
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(closeButton)
 
         NSLayoutConstraint.activate([
+            widthAnchor.constraint(lessThanOrEqualToConstant: 340),
+
             label.topAnchor.constraint(equalTo: topAnchor, constant: 8),
             label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
@@ -90,8 +141,8 @@ final class HUDOverlay: NSVisualEffectView {
 
             closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            closeButton.widthAnchor.constraint(equalToConstant: 18),
-            closeButton.heightAnchor.constraint(equalToConstant: 18),
+            closeButton.widthAnchor.constraint(equalToConstant: 22),
+            closeButton.heightAnchor.constraint(equalToConstant: 22),
         ])
     }
 
@@ -99,65 +150,130 @@ final class HUDOverlay: NSVisualEffectView {
         onClose?()
     }
 
-    func update(stats: HUDStats) {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        let fileSizeStr = stats.fileSize > 0 ? formatter.string(fromByteCount: stats.fileSize) : "—"
+    func flushPendingStats() {
+        renderContentNow()
+    }
 
-        let dims = stats.dimensionsMM
-        let dimsStr = String(
+    func update(stats: HUDStats) {
+        pendingContent = .mesh(stats)
+        if isHidden {
+            needsRender = true
+        } else {
+            renderIfNeeded()
+        }
+    }
+
+    func updatePlatePreview(
+        fileSize: Int64,
+        plateNumber: Int,
+        plateCount: Int,
+        bambuPlate: BambuPlateInfo?
+    ) {
+        pendingContent = .plate(
+            fileSize: fileSize,
+            plateNumber: plateNumber,
+            plateCount: plateCount,
+            bambuPlate: bambuPlate
+        )
+        if isHidden {
+            needsRender = true
+        } else {
+            renderIfNeeded()
+        }
+    }
+
+    func update(toolpathStats stats: ToolpathHUDStats) {
+        pendingContent = .toolpath(stats)
+        if isHidden {
+            needsRender = true
+        } else {
+            renderIfNeeded()
+        }
+    }
+
+    private func renderContentNow() {
+        guard let content = pendingContent else { return }
+        needsRender = false
+        switch content {
+        case let .mesh(stats):
+            label.stringValue = buildMeshText(stats)
+        case let .plate(fileSize, plateNumber, plateCount, bambuPlate):
+            label.stringValue = buildPlateText(
+                fileSize: fileSize,
+                plateNumber: plateNumber,
+                plateCount: plateCount,
+                bambuPlate: bambuPlate
+            )
+        case let .toolpath(stats):
+            label.stringValue = buildToolpathText(stats)
+        }
+    }
+
+    @discardableResult
+    private func renderIfNeeded() -> Bool {
+        guard pendingContent != nil else { return false }
+        if isHidden {
+            needsRender = true
+            return false
+        }
+        renderContentNow()
+        return true
+    }
+
+    private func sanitize(_ input: String) -> String {
+        UntrustedTextSanitizer.singleLine(input, maxScalars: 256)
+    }
+
+    private func formatDimensionsMM(_ dims: simd_float3) -> String {
+        guard dims.x.isFinite, dims.y.isFinite, dims.z.isFinite else { return "—" }
+        return String(
             format: "%.1f \u{00D7} %.1f \u{00D7} %.1f mm",
             dims.x, dims.y, dims.z
         )
+    }
 
-        // Volume in cm³ for human readability (1 cm³ = 1 ml). 3D-printed parts are
-        // typically 1–500 cm³; mm³ is too granular and m³ is absurd for hobby printing.
-        let volumeCM3 = stats.volumeMM3 / 1000.0
-        let volumeStr = volumeCM3 > 0 ? String(format: "%.1f cm³", volumeCM3) : "—"
+    private func fileSizeString(_ fileSize: Int64) -> String {
+        fileSize > 0 ? Self.byteCountFormatter.string(fromByteCount: fileSize) : "—"
+    }
+
+    private func buildMeshText(_ stats: HUDStats) -> String {
+        let dimsStr = formatDimensionsMM(stats.dimensionsMM)
+
+        let volumeStr: String
+        if stats.volumeMM3.isFinite, stats.volumeMM3 > 0 {
+            let volumeCM3 = stats.volumeMM3 / 1000.0
+            volumeStr = volumeCM3.isFinite ? String(format: "%.1f cm³", volumeCM3) : "—"
+        } else {
+            volumeStr = "—"
+        }
 
         var lines = [
             "\(String(localized: "Triangles")): \(stats.triangleCount.formatted())",
             "\(String(localized: "Vertices")): \(stats.vertexCount.formatted())",
             "\(String(localized: "Bounds")): \(dimsStr)",
             "\(String(localized: "Volume")): \(volumeStr)",
-            "\(String(localized: "File")): \(fileSizeStr)",
+            "\(String(localized: "File")): \(fileSizeString(stats.fileSize))",
         ]
 
-        // Append 3MF metadata when available.
         if let md = stats.metadata {
             if let app = md.application {
-                lines.append("\(String(localized: "Slicer")): \(app)")
+                lines.append("\(String(localized: "Slicer")): \(sanitize(app))")
             }
             if let title = md.title {
-                lines.append("\(String(localized: "Title")): \(title)")
+                lines.append("\(String(localized: "Title")): \(sanitize(title))")
             }
             if let designer = md.designer {
-                lines.append("\(String(localized: "Designer")): \(designer)")
+                lines.append("\(String(localized: "Designer")): \(sanitize(designer))")
             }
             if let date = md.creationDate {
-                lines.append("\(String(localized: "Created")): \(date)")
+                lines.append("\(String(localized: "Created")): \(sanitize(date))")
             }
         }
 
-        // Bambu/Orca plate JSON: filament weight, print time, machine.
         if let bp = stats.bambuPlate {
-            if let machine = bp.machineId {
-                lines.append("\(String(localized: "Printer")): \(machine)")
-            }
-            if let g = bp
-                .totalFilamentGrams
-            {
-                lines.append("\(String(localized: "Filament")): \(String(format: "%.1f g", g))")
-            }
-            if let s = bp.predictionSeconds {
-                let h = s / 3600
-                let m = (s % 3600) / 60
-                let timeStr = h > 0 ? "\(h)h \(m)m" : "\(m)m"
-                lines.append("\(String(localized: "Print Time")): \(timeStr)")
-            }
+            appendBambuLines(&lines, bp: bp)
         }
 
-        // Multi-material list with hex color codes (3MF `<basematerials>`).
         if !stats.materials.isEmpty {
             lines.append("\(String(localized: "Materials")): \(stats.materials.count)")
             for mat in stats.materials.prefix(8) {
@@ -167,7 +283,7 @@ final class HUDOverlay: NSVisualEffectView {
                     let b = Int((c.z * 255).rounded())
                     return String(format: "#%02X%02X%02X", r, g, b)
                 } ?? "—"
-                let name = mat.name.isEmpty ? "(unnamed)" : mat.name
+                let name = mat.name.isEmpty ? "(unnamed)" : sanitize(mat.name)
                 lines.append("  \(hex)  \(name)")
             }
             if stats.materials.count > 8 {
@@ -175,74 +291,76 @@ final class HUDOverlay: NSVisualEffectView {
             }
         }
 
-        label.stringValue = lines.joined(separator: "\n")
+        return lines.joined(separator: "\n")
     }
 
-    /// Lightweight HUD shown over embedded 2D plate thumbnails before full 3D mesh load.
-    func updatePlatePreview(
+    private func buildPlateText(
         fileSize: Int64,
         plateNumber: Int,
         plateCount: Int,
         bambuPlate: BambuPlateInfo?
-    ) {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        let fileSizeStr = fileSize > 0 ? formatter.string(fromByteCount: fileSize) : "—"
-
+    ) -> String {
         var lines: [String] = []
         if plateCount > 1 {
             lines.append("\(String(localized: "Plate")): \(plateNumber) / \(plateCount)")
         }
         if let bp = bambuPlate {
             if let title = bp.title, !title.isEmpty {
-                lines.append("\(String(localized: "Title")): \(title)")
+                lines.append("\(String(localized: "Title")): \(sanitize(title))")
             }
-            if let machine = bp.machineId {
-                lines.append("\(String(localized: "Printer")): \(machine)")
-            }
-            if let g = bp.totalFilamentGrams {
-                lines.append("\(String(localized: "Filament")): \(String(format: "%.1f g", g))")
-            }
-            if let s = bp.predictionSeconds {
-                let h = s / 3600
-                let m = (s % 3600) / 60
-                let timeStr = h > 0 ? "\(h)h \(m)m" : "\(m)m"
-                lines.append("\(String(localized: "Print Time")): \(timeStr)")
-            }
+            appendBambuLines(&lines, bp: bp, includeTitle: false)
         }
-        lines.append("\(String(localized: "File")): \(fileSizeStr)")
-        label.stringValue = lines.joined(separator: "\n")
+        lines.append("\(String(localized: "File")): \(fileSizeString(fileSize))")
+        return lines.joined(separator: "\n")
     }
 
-    /// Renders G-code stats in the same panel.
-    func update(toolpathStats stats: ToolpathHUDStats) {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        let fileSizeStr = stats.fileSize > 0 ? formatter.string(fromByteCount: stats.fileSize) : "—"
-
-        let dims = stats.dimensionsMM
-        let dimsStr = String(
-            format: "%.1f \u{00D7} %.1f \u{00D7} %.1f mm",
-            dims.x, dims.y, dims.z
-        )
-
-        let etaSeconds = Int(stats.estimatedSeconds.rounded())
-        let etaStr = if etaSeconds <= 0 {
-            "—"
-        } else {
-            String(format: "%dh %02dm %02ds", etaSeconds / 3600, (etaSeconds % 3600) / 60, etaSeconds % 60)
+    private func appendBambuLines(_ lines: inout [String], bp: BambuPlateInfo, includeTitle: Bool = true) {
+        if includeTitle, let title = bp.title, !title.isEmpty {
+            lines.append("\(String(localized: "Title")): \(sanitize(title))")
         }
+        if let machine = bp.machineId {
+            lines.append("\(String(localized: "Printer")): \(sanitize(machine))")
+        }
+        if let g = bp.totalFilamentGrams, g.isFinite {
+            lines.append("\(String(localized: "Filament")): \(String(format: "%.1f g", g))")
+        }
+        if let s = bp.predictionSeconds, s > 0 {
+            let h = s / 3600
+            let m = (s % 3600) / 60
+            let timeStr = h > 0 ? "\(h)h \(m)m" : "\(m)m"
+            lines.append("\(String(localized: "Print Time")): \(timeStr)")
+        }
+    }
+
+    private func buildToolpathText(_ stats: ToolpathHUDStats) -> String {
+        let dimsStr = formatDimensionsMM(stats.dimensionsMM)
+
+        let etaStr: String
+        if stats.estimatedSeconds.isFinite, stats.estimatedSeconds > 0 {
+            let etaSeconds = Int(stats.estimatedSeconds.rounded())
+            etaStr = String(
+                format: "%dh %02dm %02ds",
+                etaSeconds / 3600,
+                (etaSeconds % 3600) / 60,
+                etaSeconds % 60
+            )
+        } else {
+            etaStr = "—"
+        }
+
+        let extruded = stats.totalExtrudedMM.isFinite ? stats.totalExtrudedMM : 0
+        let travel = stats.totalTravelMM.isFinite ? stats.totalTravelMM : 0
 
         let lines = [
             "\(String(localized: "Layers")): \(stats.layerCount.formatted())",
             "\(String(localized: "Segments")): \(stats.segmentCount.formatted())",
-            "\(String(localized: "Extruded")): \(String(format: "%.1f mm", stats.totalExtrudedMM))",
-            "\(String(localized: "Travel")): \(String(format: "%.1f mm", stats.totalTravelMM))",
+            "\(String(localized: "Extruded")): \(String(format: "%.1f mm", extruded))",
+            "\(String(localized: "Travel")): \(String(format: "%.1f mm", travel))",
             "\(String(localized: "Bounds")): \(dimsStr)",
             "\(String(localized: "Print Time")): \(etaStr)",
             "\(String(localized: "Color Mode")): \(stats.colorMode)",
-            "\(String(localized: "File")): \(fileSizeStr)",
+            "\(String(localized: "File")): \(fileSizeString(stats.fileSize))",
         ]
-        label.stringValue = lines.joined(separator: "\n")
+        return lines.joined(separator: "\n")
     }
 }

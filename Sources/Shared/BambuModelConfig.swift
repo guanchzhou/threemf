@@ -121,7 +121,9 @@ public struct BambuModelConfig: Sendable, Hashable {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let raw = root["filament_colour"] as? [String]
         else { return [] }
-        return raw.map { parseHexColor($0) ?? SIMD4<Float>(0.85, 0.85, 0.85, 1) }
+        return raw.prefix(ThreeMFMeshParser.maxMaterials).map {
+            parseHexColor($0) ?? SIMD4<Float>(0.85, 0.85, 0.85, 1)
+        }
     }
 
     /// Maximum `paint_color` hex length accepted per triangle. Real MMU segmentation strings
@@ -137,7 +139,14 @@ public struct BambuModelConfig: Sendable, Hashable {
     /// `3+e`, `e==14` → 8-bit extended `17+v`). A split triangle has 2 bits `special_side` then
     /// `nss+1` recursive children; we collect leaf states and return the most common painted one.
     static func decodePaintColor(_ hex: String) -> Int {
-        let utf8 = Array(hex.utf8)
+        if let result = hex.utf8.withContiguousStorageIfAvailable({ decodePaintColor(utf8: $0) }) {
+            return result
+        }
+        let bytes = Array(hex.utf8)
+        return bytes.withUnsafeBufferPointer { decodePaintColor(utf8: $0) }
+    }
+
+    static func decodePaintColor(utf8: UnsafeBufferPointer<UInt8>) -> Int {
         guard !utf8.isEmpty, utf8.count <= maxPaintColorHexBytes else { return 0 }
         for b in utf8 where hexNibble(b) == nil {
             return 0
@@ -158,35 +167,94 @@ public struct BambuModelConfig: Sendable, Hashable {
             }
             return r
         }
-        var counts: [Int: Int] = [:]
-        func decode(depth: Int) {
+        var inlineCounts = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var extraSlots: [(state: Int, count: Int)] = []
+        func bump(_ state: Int) {
+            guard state >= 1 else { return }
+            if state < 16 {
+                switch state {
+                case 1: inlineCounts.0 += 1
+                case 2: inlineCounts.1 += 1
+                case 3: inlineCounts.2 += 1
+                case 4: inlineCounts.3 += 1
+                case 5: inlineCounts.4 += 1
+                case 6: inlineCounts.5 += 1
+                case 7: inlineCounts.6 += 1
+                case 8: inlineCounts.7 += 1
+                case 9: inlineCounts.8 += 1
+                case 10: inlineCounts.9 += 1
+                case 11: inlineCounts.10 += 1
+                case 12: inlineCounts.11 += 1
+                case 13: inlineCounts.12 += 1
+                case 14: inlineCounts.13 += 1
+                case 15: inlineCounts.14 += 1
+                default: break
+                }
+            } else if let idx = extraSlots.firstIndex(where: { $0.state == state }) {
+                extraSlots[idx].count += 1
+            } else {
+                extraSlots.append((state, 1))
+            }
+        }
+        func dominantState() -> Int {
+            let inline: [Int] = [
+                inlineCounts.0, inlineCounts.1, inlineCounts.2, inlineCounts.3,
+                inlineCounts.4, inlineCounts.5, inlineCounts.6, inlineCounts.7,
+                inlineCounts.8, inlineCounts.9, inlineCounts.10, inlineCounts.11,
+                inlineCounts.12, inlineCounts.13, inlineCounts.14, inlineCounts.15,
+            ]
+            var bestState = 0
+            var bestCount = 0
+            for state in 1 ... 15 {
+                let count = inline[state - 1]
+                if count > bestCount {
+                    bestCount = count
+                    bestState = state
+                }
+            }
+            for slot in extraSlots where slot.count > bestCount {
+                bestCount = slot.count
+                bestState = slot.state
+            }
+            return bestState
+        }
+        func readLeafState() -> Int {
+            let sc = read(2)
+            if sc < 3 {
+                return sc
+            }
+            let e = read(4)
+            if e == 14 {
+                return 17 + read(8)
+            }
+            return 3 + e
+        }
+        func decodeSubTree(depth: Int) {
             guard depth < 32, pos < totalBits else { return }
             let nss = read(2)
             if nss == 0 {
-                let sc = read(2)
-                let state: Int
-                if sc < 3 {
-                    state = sc
-                } else {
-                    let e = read(4)
-                    if e == 14 {
-                        state = 17 + read(8)
-                    } else {
-                        state = 3 + e
-                    }
-                }
+                let state = readLeafState()
                 if state >= 1 {
-                    counts[state, default: 0] += 1
+                    bump(state)
                 }
             } else {
                 _ = read(2) // special_side
                 for _ in 0 ... nss {
-                    decode(depth: depth + 1)
-                } // nss + 1 children
+                    decodeSubTree(depth: depth + 1)
+                }
             }
         }
-        decode(depth: 0)
-        return counts.max { $0.value < $1.value }?.key ?? 0
+        guard pos < totalBits else { return 0 }
+        let rootNSS = read(2)
+        if rootNSS == 0 {
+            let state = readLeafState()
+            return state >= 1 ? state : 0
+        }
+        _ = read(2) // special_side
+        for _ in 0 ... rootNSS {
+            decodeSubTree(depth: 1)
+        }
+        return dominantState()
     }
 
     @inline(__always)
@@ -285,14 +353,14 @@ private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
                 objectExtruder[oid] = n
             }
         case "plate":
-            if key == "plater_id", let id = Int(value) {
+            if key == "plater_id", let id = Int(value), id >= 1, id <= 1024 {
                 currentPlate = PlateAcc(
                     id: id,
                     name: currentPlate?.name ?? "",
                     objectIds: currentPlate?.objectIds ?? []
                 )
             } else if key == "plater_name" {
-                currentPlate?.name = value
+                currentPlate?.name = UntrustedTextSanitizer.singleLine(value, maxScalars: 256)
             }
         case "model_instance":
             if key == "object_id" {
@@ -316,7 +384,9 @@ private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
         case "object":
             currentObjectId = nil
         case "plate":
-            if let plate = currentPlate {
+            if let plate = currentPlate, plate.id >= 1, plate.id <= 1024,
+               plates.count < 256, !plates.contains(where: { $0.id == plate.id })
+            {
                 plates.append(plate)
             }
             currentPlate = nil

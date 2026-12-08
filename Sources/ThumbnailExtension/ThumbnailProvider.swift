@@ -30,7 +30,7 @@ class ThumbnailProvider: QLThumbnailProvider {
 
         // Cache check — .3mf, .stl, and .gcode write a PNG to the cache after rendering,
         // so a hit here saves the entire parse+render path on subsequent icon requests.
-        if let cached = ThumbnailCache.cachedThumbnail(for: request.fileURL),
+        if let cached = ThumbnailCache.cachedValidatedPNG(for: request.fileURL),
            let image = decodedThumbnail(cached, request: request)
         {
             renderImageThumbnail(image: image, request: request, handler: handler)
@@ -74,18 +74,18 @@ class ThumbnailProvider: QLThumbnailProvider {
                 computesStatistics: false
             )
             let scene = ToolpathSceneBuilder.buildTopDownScene(from: toolpath)
-            let maxSize = request.maximumSize
-            let size = CGSize(width: min(maxSize.width, 512), height: min(maxSize.height, 512))
+            let size = thumbnailContextSize(for: request, cap: 512)
             let image = snapshotScene(scene, size: size)
 
-            if let png = pngRepresentation(of: image) {
-                ThumbnailCache.store(png, for: request.fileURL)
-            }
+            let png = pngRepresentation(of: image)
             let reply = QLThumbnailReply(contextSize: size) { () -> Bool in
                 image.draw(in: CGRect(origin: .zero, size: size))
                 return true
             }
             handler(reply, nil)
+            if let png {
+                scheduleCacheStore(png, for: request.fileURL)
+            }
         } catch {
             log.error("G-code thumbnail parse failed: \(error.localizedDescription, privacy: .public)")
             handler(nil, error)
@@ -117,10 +117,8 @@ class ThumbnailProvider: QLThumbnailProvider {
         {
             // Cache full-size embedded PNGs unconditionally; skip caching `_small` icon variants
             // under the shared key so a later 512px Cover Flow request still gets crisp pixels.
-            if maxPx > 128 {
-                ThumbnailCache.store(imageData, for: request.fileURL)
-            }
-            renderImageThumbnail(image: image, request: request, handler: handler)
+            let cachePNG = maxPx > 128 ? imageData : nil
+            renderImageThumbnail(image: image, request: request, cachePNG: cachePNG, handler: handler)
             return
         }
 
@@ -141,7 +139,19 @@ class ThumbnailProvider: QLThumbnailProvider {
                 cancellation: cancellation,
                 computesNormals: false
             )
-            var displayMesh = fullMesh.plates.count > 1 ? fullMesh.submesh(plateIndex: 0) : fullMesh
+            var displayMesh = fullMesh
+            if fullMesh.plates.count > 1 {
+                let plateZero = fullMesh.submesh(plateIndex: 0)
+                if plateZero.indices.isEmpty {
+                    if let idx = (0 ..< fullMesh.plates.count).first(where: {
+                        !fullMesh.submesh(plateIndex: $0).indices.isEmpty
+                    }) {
+                        displayMesh = fullMesh.submesh(plateIndex: idx)
+                    }
+                } else {
+                    displayMesh = plateZero
+                }
+            }
             try displayMesh.computeNormals(cancellation: cancellation)
             renderSceneThumbnail(mesh: displayMesh, request: request, handler: handler)
         } catch {
@@ -177,7 +187,24 @@ class ThumbnailProvider: QLThumbnailProvider {
 
     private func maxPixelSize(for request: QLFileThumbnailRequest) -> Int {
         let maxSize = request.maximumSize
-        return Int((max(maxSize.width, maxSize.height) * max(request.scale, 1)).rounded(.up))
+        let w = maxSize.width.isFinite ? maxSize.width : 1
+        let h = maxSize.height.isFinite ? maxSize.height : 1
+        let scale = request.scale.isFinite ? max(request.scale, 1) : 1
+        let raw = Int((max(w, h) * scale).rounded(.up))
+        return min(max(raw, 1), SafePNGValidator.maxPixelDimension)
+    }
+
+    private func thumbnailContextSize(for request: QLFileThumbnailRequest, cap: CGFloat) -> CGSize {
+        let maxSize = request.maximumSize
+        let w = maxSize.width.isFinite ? min(maxSize.width, cap) : cap
+        let h = maxSize.height.isFinite ? min(maxSize.height, cap) : cap
+        return CGSize(width: max(1, w), height: max(1, h))
+    }
+
+    private func scheduleCacheStore(_ png: Data, for url: URL) {
+        DispatchQueue.global(qos: .utility).async {
+            ThumbnailCache.store(png, for: url)
+        }
     }
 
     /// Decodes at most the requested size in pixels so an embedded PNG near the 16 MP cap
@@ -189,31 +216,47 @@ class ThumbnailProvider: QLThumbnailProvider {
     private func renderImageThumbnail(
         image: CGImage,
         request: QLFileThumbnailRequest,
+        cachePNG: Data? = nil,
         handler: @escaping (QLThumbnailReply?, Error?) -> Void
     ) {
         let maxSize = request.maximumSize
-        let backingScale = max(request.scale, 1)
+        let minSize = request.minimumSize
+        let backingScale = request.scale.isFinite ? max(request.scale, 1) : 1
         // The decoded image is in pixels; contextSize is in points.
         let imageSize = CGSize(
             width: CGFloat(image.width) / backingScale,
             height: CGFloat(image.height) / backingScale
         )
-        let scale = min(maxSize.width / imageSize.width, maxSize.height / imageSize.height, 1.0)
-        let thumbnailSize = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        let maxW = maxSize.width.isFinite ? max(1, maxSize.width) : 1
+        let maxH = maxSize.height.isFinite ? max(1, maxSize.height) : 1
+        let fitScale = min(maxW / imageSize.width, maxH / imageSize.height, 1.0)
+        let thumbnailSize = CGSize(width: imageSize.width * fitScale, height: imageSize.height * fitScale)
 
-        let reply = QLThumbnailReply(contextSize: thumbnailSize) { (context: CGContext) -> Bool in
+        let minW = minSize.width.isFinite ? max(1, minSize.width) : 1
+        let minH = minSize.height.isFinite ? max(1, minSize.height) : 1
+        let contextW = min(max(thumbnailSize.width, minW), maxW)
+        let contextH = min(max(thumbnailSize.height, minH), maxH)
+        let contextSize = CGSize(width: contextW, height: contextH)
+
+        let reply = QLThumbnailReply(contextSize: contextSize) { (context: CGContext) -> Bool in
             context.interpolationQuality = .high
-            // The drawing context is in backing pixels, not points.
+            let pixelW = thumbnailSize.width * backingScale
+            let pixelH = thumbnailSize.height * backingScale
+            let canvasW = contextSize.width * backingScale
+            let canvasH = contextSize.height * backingScale
             let pixelRect = CGRect(
-                x: 0,
-                y: 0,
-                width: thumbnailSize.width * backingScale,
-                height: thumbnailSize.height * backingScale
+                x: (canvasW - pixelW) / 2,
+                y: (canvasH - pixelH) / 2,
+                width: pixelW,
+                height: pixelH
             )
             context.draw(image, in: pixelRect)
             return true
         }
         handler(reply, nil)
+        if let cachePNG {
+            scheduleCacheStore(cachePNG, for: request.fileURL)
+        }
     }
 
     private func renderSceneThumbnail(
@@ -222,19 +265,18 @@ class ThumbnailProvider: QLThumbnailProvider {
         handler: @escaping (QLThumbnailReply?, Error?) -> Void
     ) {
         let scene = SceneBuilder.buildScene(from: mesh)
-        let maxSize = request.maximumSize
-        let size = CGSize(width: min(maxSize.width, 512), height: min(maxSize.height, 512))
+        let size = thumbnailContextSize(for: request, cap: 512)
         let image = snapshotScene(scene, size: size)
 
-        if let png = pngRepresentation(of: image) {
-            ThumbnailCache.store(png, for: request.fileURL)
-        }
-
+        let png = pngRepresentation(of: image)
         let reply = QLThumbnailReply(contextSize: size) { () -> Bool in
             image.draw(in: CGRect(origin: .zero, size: size))
             return true
         }
         handler(reply, nil)
+        if let png {
+            scheduleCacheStore(png, for: request.fileURL)
+        }
     }
 
     private func snapshotScene(_ scene: SCNScene, size: CGSize) -> NSImage {
@@ -251,7 +293,8 @@ class ThumbnailProvider: QLThumbnailProvider {
     }
 
     private func fileSizeBytes(for url: URL) -> Int64? {
-        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
+        let resolved = url.resolvingSymlinksInPath()
+        guard let size = (try? resolved.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
             return nil
         }
         return Int64(size)

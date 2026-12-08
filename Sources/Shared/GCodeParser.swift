@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import simd
@@ -157,10 +158,10 @@ public enum GCodeParser {
                     }
                 }
 
-                if retainsSegments, downsampleBudget == nil, segments.count >= limits.maxGCodeSegments {
-                    log.notice("GCodeParser: reached maxSegments cap (\(limits.maxGCodeSegments)); truncating")
-                    hitSegmentCap = true
-                } else if !retainsSegments, totalEmittedSegments >= limits.maxGCodeSegments {
+                if totalEmittedSegments >= limits.maxGCodeSegments {
+                    if retainsSegments, downsampleBudget == nil {
+                        log.notice("GCodeParser: reached maxSegments cap (\(limits.maxGCodeSegments)); truncating")
+                    }
                     hitSegmentCap = true
                 }
             }
@@ -215,30 +216,39 @@ public enum GCodeParser {
                 }
             }
 
+            var lastPollPos = 0
             while i < count {
-                try poller.tick()
                 if hitSegmentCap {
                     break
                 }
-                // Find end of line.
-                var lineEnd = i
-                while lineEnd < count, base[lineEnd] != 0x0A {
+                if i - lastPollPos >= 65536 {
                     try poller.tick()
-                    lineEnd += 1
+                    lastPollPos = i
                 }
-                defer { i = lineEnd + 1 }
-                // Real G-code lines are tiny. Bounding pathological lines also bounds all
-                // secondary scans over the same range after the cancellable newline search.
-                guard lineEnd - i <= 1_048_576 else { continue }
 
-                // Skip comments (`;` or `()`). Process the portion before any `;` and
-                // skip parenthesized comments inline.
-                var commentStart = lineEnd
-                for j in i ..< lineEnd where base[j] == 0x3B {
-                    commentStart = j; break
+                let lineStart = i
+                let newlinePtr = Darwin.memchr(base.advanced(by: i), 0x0A, count - i)
+                let lineEnd: Int = newlinePtr.map {
+                    base.distance(to: UnsafePointer($0.assumingMemoryBound(to: UInt8.self)))
+                } ?? count
+                defer { i = lineEnd < count ? lineEnd + 1 : count }
+                try poller.tick()
+                lastPollPos = lineEnd
+                guard lineEnd - lineStart <= 1_048_576 else { continue }
+
+                var p = lineStart
+                while p < lineEnd, base[p] == 0x20 || base[p] == 0x09 {
+                    p += 1
                 }
-                let endOfCode = commentStart
-                var p = i
+                if p >= lineEnd || base[p] == 0x3B {
+                    continue
+                }
+
+                var endOfCode = lineEnd
+                for j in p ..< lineEnd where base[j] == 0x3B {
+                    endOfCode = j
+                    break
+                }
                 skipWhitespaceAndParens(&p, limit: endOfCode)
                 guard p < endOfCode else { continue }
 
@@ -315,13 +325,13 @@ public enum GCodeParser {
                 var radius: Float = 0
                 var sawR = false
 
-                while p < endOfCode {
+                while p < endOfCode, base[p] != 0x3B {
                     skipWhitespaceAndParens(&p, limit: endOfCode)
-                    guard p < endOfCode else { break }
+                    guard p < endOfCode, base[p] != 0x3B else { break }
                     let key = base[p]
                     p += 1
                     let valStart = p
-                    while p < endOfCode {
+                    while p < endOfCode, base[p] != 0x3B {
                         let c = base[p]
                         // End of token when we hit whitespace, comment opener, or another letter.
                         // Keep an exponent marker (`1e999`, `1E-3`) inside the number so
@@ -390,7 +400,6 @@ public enum GCodeParser {
                     }
                 }
 
-                // Drop moves with non-finite coordinates (e.g. 1e999 → Inf).
                 if (sawX && !newX.isFinite) || (sawY && !newY.isFinite) || (sawZ && !newZ.isFinite)
                     || (sawE && !newE.isFinite)
                 {
@@ -497,10 +506,7 @@ public enum GCodeParser {
                 let rawSegs = ceil(abs(Double(arcRadius) * Double(sweep)) / Double(arcChordMM))
                 guard rawSegs.isFinite else { continue }
                 var nSeg = max(1, Int(min(rawSegs, Double(maxSegmentsPerArc))))
-                if downsampleBudget == nil {
-                    let remaining = max(1, limits.maxGCodeSegments - segments.count)
-                    nSeg = min(nSeg, remaining)
-                }
+                nSeg = min(nSeg, max(0, limits.maxGCodeSegments - totalEmittedSegments))
 
                 noteLayer(forZ: newZ, extrudes: extrudes)
 
@@ -514,12 +520,15 @@ public enum GCodeParser {
                         startAngle + sweep * t
                     }
                     let xy = center + simd_float2(cos(angle), sin(angle)) * arcRadius
-                    let z = pos.z + (newZ - pos.z) * t
+                    let z = (1.0 - t) * pos.z + t * newZ
                     // Snap the final chord exactly to the commanded endpoint.
                     let end = if s == nSeg {
                         simd_float3(newX, newY, newZ)
                     } else {
                         simd_float3(xy.x, xy.y, z)
+                    }
+                    guard end.x.isFinite, end.y.isFinite, end.z.isFinite else {
+                        break
                     }
                     emitSegment(from: prev, to: end, extrudes: extrudes)
                     prev = end

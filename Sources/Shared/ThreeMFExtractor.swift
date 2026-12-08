@@ -22,6 +22,9 @@ public enum ThreeMFExtractor {
     /// Maximum allowed thumbnail size (10 MB) to prevent ZIP bomb attacks
     private static let maxThumbnailSize = 10 * 1024 * 1024
 
+    /// Per-plate JSON sidecar cap (256 KB).
+    private static let maxPlateJSONSize = 256 * 1024
+
     /// Aggregate decompression byte budget across all thumbnail candidates in one call (24 MB).
     static let maxAggregateExtractBytes = 24 * 1024 * 1024
 
@@ -140,15 +143,14 @@ public enum ThreeMFExtractor {
 
         // Fallback: any PNG in thumbnail-like directories, in central-directory order.
         var candidates = 0
-        for entry in archive.entries {
+        for entry in archive.pngEntries {
             try cancellation?.check()
             guard budget.remaining > 0 else { break }
             let path = entry.path.lowercased()
-            guard path.hasSuffix(".png"),
-                  path.hasPrefix("metadata/")
-                  || path.hasPrefix("thumbnail/")
-                  || path.hasPrefix("auxiliaries/.thumbnails/"),
-                  !tried.contains(entry.path)
+            guard path.hasPrefix("metadata/")
+                || path.hasPrefix("thumbnail/")
+                || path.hasPrefix("auxiliaries/.thumbnails/"),
+                !tried.contains(entry.path)
             else { continue }
             candidates += 1
             if candidates > maxFallbackCandidates {
@@ -183,6 +185,26 @@ public enum ThreeMFExtractor {
                 throw ThreeMFExtractorError.thumbnailTooLarge
             }
             try budget?.consume(chunk.count)
+            data.append(chunk)
+        }
+        return data
+    }
+
+    private static func extractPlateJSONEntry(
+        _ entry: Entry,
+        from archive: ThreeMFArchive,
+        cancellation: ParseCancellation? = nil
+    ) throws -> Data {
+        try cancellation?.check()
+        guard entry.uncompressedSize <= UInt64(maxPlateJSONSize) else {
+            throw ThreeMFExtractorError.thumbnailTooLarge
+        }
+        var data = Data()
+        _ = try archive.archive.extract(entry) { chunk in
+            try cancellation?.check()
+            if data.count + chunk.count > maxPlateJSONSize {
+                throw ThreeMFExtractorError.thumbnailTooLarge
+            }
             data.append(chunk)
         }
         return data
@@ -230,9 +252,9 @@ public enum ThreeMFExtractor {
         // `kind` 0 = plate (preferred), 1 = top; we keep one path per plate index.
         var byIndex: [Int: (kind: Int, path: String)] = [:]
 
-        for entry in archive.entries {
+        for entry in archive.pngEntries {
             let lower = entry.path.lowercased()
-            guard lower.hasPrefix("metadata/"), lower.hasSuffix(".png") else { continue }
+            guard lower.hasPrefix("metadata/") else { continue }
             let basename = String(lower.split(separator: "/").last ?? "")
             guard let (kind, idx) = Self.plateKindAndIndex(basename: basename) else { continue }
             guard entry.uncompressedSize <= UInt64(maxThumbnailSize) else { continue }
@@ -253,24 +275,32 @@ public enum ThreeMFExtractor {
     /// path is not present in the archive (e.g. listing was stale).
     /// Repeated calls hit `ThumbnailCache` — keyed by `<archive-path>:<plate-path>` — so
     /// cycling between plates only pays the ZIP-extract cost once per plate per file mtime.
-    public static func extractPlate(_ plate: PlateThumbnail, from fileURL: URL) throws -> Data? {
-        // Cache hit: skip the ZIP extraction entirely. extraKey discriminates per-plate
-        // entries within the same source archive.
-        if let cached = ThumbnailCache.cachedThumbnail(for: fileURL, extraKey: plate.path) {
+    public static func extractPlate(
+        _ plate: PlateThumbnail,
+        from fileURL: URL,
+        cacheOnDisk: Bool = true
+    ) throws -> Data? {
+        if cacheOnDisk, let cached = ThumbnailCache.cachedValidatedPNG(for: fileURL, extraKey: plate.path) {
             return cached
         }
-        return try extractPlate(plate, from: ThreeMFArchive(url: fileURL))
+        return try extractPlate(plate, from: ThreeMFArchive(url: fileURL), cacheOnDisk: cacheOnDisk)
     }
 
-    static func extractPlate(_ plate: PlateThumbnail, from archive: ThreeMFArchive) throws -> Data? {
-        if let cached = ThumbnailCache.cachedThumbnail(for: archive.url, extraKey: plate.path) {
+    static func extractPlate(
+        _ plate: PlateThumbnail,
+        from archive: ThreeMFArchive,
+        cacheOnDisk: Bool = true
+    ) throws -> Data? {
+        if cacheOnDisk, let cached = ThumbnailCache.cachedValidatedPNG(for: archive.url, extraKey: plate.path) {
             return cached
         }
         guard let entry = archive.entry(plate.path) else { return nil }
         let data = try extractThumbnailEntry(entry, from: archive)
         guard !data.isEmpty else { return nil }
         let safe = try validatedPNG(data)
-        ThumbnailCache.store(safe, for: archive.url, extraKey: plate.path)
+        if cacheOnDisk {
+            ThumbnailCache.store(safe, for: archive.url, extraKey: plate.path)
+        }
         return safe
     }
 
@@ -289,7 +319,8 @@ public enum ThreeMFExtractor {
         ]
         for path in candidatePaths {
             guard let entry = archive.entry(path),
-                  let data = try? extractThumbnailEntry(entry, from: archive)
+                  entry.uncompressedSize <= UInt64(maxPlateJSONSize),
+                  let data = try? extractPlateJSONEntry(entry, from: archive)
             else { continue }
             if let info = BambuPlateInfo.parse(data) {
                 return info
@@ -307,7 +338,7 @@ public enum ThreeMFExtractor {
         for (prefix, kind) in [("plate_", 0), ("top_", 1)] {
             guard basename.hasPrefix(prefix), basename.hasSuffix(".png") else { continue }
             let mid = basename.dropFirst(prefix.count).dropLast(4) // strip prefix and ".png"
-            if let n = Int(mid) {
+            if let n = Int(mid), n >= 1, n <= 1024 {
                 return (kind, n)
             }
         }

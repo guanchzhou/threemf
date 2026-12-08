@@ -69,6 +69,18 @@ public enum ThumbnailCache {
         return data
     }
 
+    /// Returns cached PNG bytes only after `SafePNGValidator` accepts them; drops corrupt entries.
+    public static func cachedValidatedPNG(for url: URL, extraKey: String = "") -> Data? {
+        guard let key = cacheKey(for: url, extraKey: extraKey),
+              let data = cachedThumbnail(for: url, extraKey: extraKey) else { return nil }
+        guard (try? SafePNGValidator.validatePNGData(data)) != nil else {
+            let file = cacheFileURL(for: key)
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
+        return data
+    }
+
     /// Stores PNG data for `url`. Best-effort: errors are silently ignored (the worst case
     /// is a cache miss next time, which is the same as no cache).
     public static func store(_ data: Data, for url: URL, extraKey: String = "") {
@@ -136,17 +148,16 @@ public enum ThumbnailCache {
     /// size + mtime so any edit or move produces a different key (cache miss) without
     /// tracking inode changes. `extraKey` discriminates per-plate / per-variant entries.
     private static func cacheKey(for url: URL, extraKey: String = "") -> String? {
+        let resolvedPath = url.resolvingSymlinksInPath().path
         guard
-            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+            let attrs = try? FileManager.default.attributesOfItem(atPath: resolvedPath),
             let size = attrs[.size] as? Int,
             let mtime = attrs[.modificationDate] as? Date
         else { return nil }
 
-        let composite = extraKey.isEmpty ? url.path : "\(url.path)::\(extraKey)"
+        let composite = extraKey.isEmpty ? resolvedPath : "\(resolvedPath)::\(extraKey)"
         let digest = SHA256.hash(data: Data(composite.utf8))
-        // 16 hex chars (64 bits) of the path hash is plenty for collision avoidance
-        // among a single user's thumbnailable files.
-        let pathHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let pathHash = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
         // Milliseconds so two writes in the same second with different fractional
         // mtimes don't share a key.
         guard let mtimeMs = millisecondsKey(for: mtime) else { return nil }

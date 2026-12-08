@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(ThreeMFCore)
+    import ThreeMFCore
+#endif
 
 // MARK: - Entry point
 
@@ -37,9 +40,11 @@ do {
         }
     }
 } catch let error as CLIError where error.isUsageError {
-    FileHandle.standardError.write(Data("error: \(error.localizedDescription)\n".utf8))
+    let msg = UntrustedTextSanitizer.terminalSafe(error.localizedDescription)
+    FileHandle.standardError.write(Data("error: \(msg)\n".utf8))
     exit(2)
 } catch {
-    FileHandle.standardError.write(Data("error: \(error.localizedDescription)\n".utf8))
+    let msg = UntrustedTextSanitizer.terminalSafe(error.localizedDescription)
+    FileHandle.standardError.write(Data("error: \(msg)\n".utf8))
     exit(1)
 }

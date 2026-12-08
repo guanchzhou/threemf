@@ -20,10 +20,16 @@ public struct BambuPlateInfo: Sendable, Hashable {
         predictionSeconds: Int? = nil,
         title: String? = nil
     ) {
-        self.machineId = machineId
+        self.machineId = Self.sanitizedLine(machineId)
         self.totalFilamentGrams = totalFilamentGrams
         self.predictionSeconds = predictionSeconds
-        self.title = title
+        self.title = Self.sanitizedLine(title)
+    }
+
+    private static func sanitizedLine(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let cleaned = UntrustedTextSanitizer.singleLine(value, maxScalars: 256)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     public var isEmpty: Bool {
@@ -36,8 +42,10 @@ public struct BambuPlateInfo: Sendable, Hashable {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        let machine = (object["printer_model_id"] as? String) ?? (object["machine_id"] as? String)
-        let title = object["title"] as? String
+        let machineRaw = (object["printer_model_id"] as? String) ?? (object["machine_id"] as? String)
+        let titleRaw = object["title"] as? String
+        let machine = sanitizedLine(machineRaw)
+        let title = sanitizedLine(titleRaw)
 
         var weight: Double?
         if let used = object["filament_used_g"] as? [Double] {

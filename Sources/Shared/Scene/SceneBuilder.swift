@@ -36,24 +36,30 @@ public enum SceneBuilder {
         let bbox = precomputedBounds ?? mesh.boundingBox
         let lo = bbox.min
         let hi = bbox.max
-        let center = (lo + hi) * 0.5
+        let loD = simd_double3(lo)
+        let hiD = simd_double3(hi)
+        let centerD = (loD + hiD) * 0.5
         modelNode.pivot = SCNMatrix4MakeTranslation(
-            CGFloat(center.x),
-            CGFloat(center.y),
-            CGFloat(center.z)
+            CGFloat(centerD.x),
+            CGFloat(centerD.y),
+            CGFloat(centerD.z)
         )
 
-        let dims = hi - lo
-        let maxDim = max(dims.x, max(dims.y, dims.z))
-        let normalizeScale: Float = maxDim > 0 ? 2.0 / maxDim : 1.0
-        modelNode.scale = SCNVector3(normalizeScale, normalizeScale, normalizeScale)
+        let dimsD = hiD - loD
+        let maxDimD = max(dimsD.x, max(dimsD.y, dimsD.z))
+        let scaleD = (maxDimD >= 1e-6 && maxDimD.isFinite) ? (2.0 / maxDimD) : 1.0
+        modelNode.scale = SCNVector3(CGFloat(scaleD), CGFloat(scaleD), CGFloat(scaleD))
 
         // Camera — front-right, slightly above (classic 3/4 view). The distance is fitted
         // to the model's silhouette so it fills ~90% of the frame, rather than a fixed
         // position that over-margins non-cubic models (e.g. tall/flat parts).
         // `bbox` is in local (Z-up) space; after the -90° X rotation, local Z maps to
         // world Y and local Y maps to world Z.
-        let halfExtents = simd_float3(dims.x, dims.z, dims.y) * (0.5 * normalizeScale)
+        let halfExtents = simd_float3(
+            Float(dimsD.x * 0.5 * scaleD),
+            Float(dimsD.z * 0.5 * scaleD),
+            Float(dimsD.y * 0.5 * scaleD)
+        )
         let cameraNode = SCNNode()
         cameraNode.name = "camera"
         cameraNode.camera = SCNCamera()
@@ -177,14 +183,20 @@ public enum SceneBuilder {
             )
         }
 
-        // Pre-count triangles per material so each index array reserves exact capacity once.
-        var triCountsByMaterial: [Int: Int] = [:]
+        let matSlotCount = mesh.materials.count + 1
+        var triCountsBySlot = [Int](repeating: 0, count: matSlotCount)
         for m in mesh.triangleMaterials {
-            triCountsByMaterial[m, default: 0] += 1
+            let slot = (m >= 0 && m < mesh.materials.count) ? (m + 1) : 0
+            triCountsBySlot[slot] += 1
         }
 
-        // Fast path when every triangle shares a single material index.
-        if triCountsByMaterial.count == 1, let onlyKey = triCountsByMaterial.keys.first {
+        var usedSlotCount = 0
+        for c in triCountsBySlot where c > 0 {
+            usedSlotCount += 1
+        }
+        if usedSlotCount == 1 {
+            let onlySlot = triCountsBySlot.firstIndex(where: { $0 > 0 }) ?? 0
+            let onlyKey = onlySlot == 0 ? -1 : onlySlot - 1
             let material = makeMaterial(for: onlyKey, meshMaterials: mesh.materials, fallback: defaultMaterial)
             return (
                 [SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)],
@@ -192,41 +204,42 @@ public enum SceneBuilder {
             )
         }
 
-        // Stable order: default group (-1) first, then materials in ascending order.
-        let orderedKeys = triCountsByMaterial.keys.sorted { a, b in
-            if a == -1 {
-                return true
-            }
-            if b == -1 {
-                return false
-            }
-            return a < b
+        var orderedSlots: [Int] = []
+        orderedSlots.reserveCapacity(usedSlotCount)
+        if triCountsBySlot[0] > 0 {
+            orderedSlots.append(0)
+        }
+        for slot in 1 ..< matSlotCount where triCountsBySlot[slot] > 0 {
+            orderedSlots.append(slot)
         }
 
-        var keyToSlot: [Int: Int] = [:]
-        keyToSlot.reserveCapacity(orderedKeys.count)
+        var slotToBucket = [Int](repeating: -1, count: matSlotCount)
         var buckets: [[UInt32]] = []
-        buckets.reserveCapacity(orderedKeys.count)
-        for (slot, key) in orderedKeys.enumerated() {
-            keyToSlot[key] = slot
+        buckets.reserveCapacity(orderedSlots.count)
+        for (bucketIdx, slot) in orderedSlots.enumerated() {
+            slotToBucket[slot] = bucketIdx
             var bucket: [UInt32] = []
-            bucket.reserveCapacity((triCountsByMaterial[key] ?? 0) * 3)
+            bucket.reserveCapacity(triCountsBySlot[slot] * 3)
             buckets.append(bucket)
         }
 
         for t in 0 ..< triCount {
-            guard let slot = keyToSlot[mesh.triangleMaterials[t]] else { continue }
-            buckets[slot].append(mesh.indices[t * 3])
-            buckets[slot].append(mesh.indices[t * 3 + 1])
-            buckets[slot].append(mesh.indices[t * 3 + 2])
+            let m = mesh.triangleMaterials[t]
+            let slot = (m >= 0 && m < mesh.materials.count) ? (m + 1) : 0
+            let bucketIdx = slotToBucket[slot]
+            guard bucketIdx >= 0 else { continue }
+            buckets[bucketIdx].append(mesh.indices[t * 3])
+            buckets[bucketIdx].append(mesh.indices[t * 3 + 1])
+            buckets[bucketIdx].append(mesh.indices[t * 3 + 2])
         }
 
         var elements: [SCNGeometryElement] = []
-        elements.reserveCapacity(orderedKeys.count)
+        elements.reserveCapacity(orderedSlots.count)
         var materials: [SCNMaterial] = []
-        materials.reserveCapacity(orderedKeys.count)
-        for (slot, key) in orderedKeys.enumerated() where !buckets[slot].isEmpty {
-            elements.append(SCNGeometryElement(indices: buckets[slot], primitiveType: .triangles))
+        materials.reserveCapacity(orderedSlots.count)
+        for (bucketIdx, slot) in orderedSlots.enumerated() where !buckets[bucketIdx].isEmpty {
+            let key = slot == 0 ? -1 : slot - 1
+            elements.append(SCNGeometryElement(indices: buckets[bucketIdx], primitiveType: .triangles))
             materials.append(makeMaterial(for: key, meshMaterials: mesh.materials, fallback: defaultMaterial))
         }
 
