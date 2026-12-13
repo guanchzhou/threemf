@@ -11,14 +11,18 @@ public enum SceneBuilder {
 
         // Geometry: build SCNGeometrySource directly from the simd_float3 buffer
         // (stride = 16 bytes, components = 3 × Float = 12 bytes; SceneKit handles padding).
-        let vertexSource = makeFloatSource(mesh.vertices, semantic: .vertex)
+        //
+        // Shading uses a crease-split copy so hard edges keep separate normals per face;
+        // bounds and framing below still use the original mesh.
+        let shaded = (mesh.normals?.isEmpty == false) ? mesh.splittingCreases() : mesh
+        let vertexSource = makeFloatSource(shaded.vertices, semantic: .vertex)
         var sources = [vertexSource]
-        if let normals = mesh.normals, !normals.isEmpty {
+        if let normals = shaded.normals, !normals.isEmpty {
             sources.append(makeFloatSource(normals, semantic: .normal))
         }
 
         // Build elements + materials in a single coordinated pass with pre-sized index buffers.
-        let (elements, materials) = makeElementsAndMaterials(mesh: mesh)
+        let (elements, materials) = makeElementsAndMaterials(mesh: shaded)
         let geometry = SCNGeometry(sources: sources, elements: elements)
         geometry.materials = materials
 
