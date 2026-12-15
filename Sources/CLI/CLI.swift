@@ -56,7 +56,7 @@ enum CLIError: Error, LocalizedError {
 }
 
 enum CLI {
-    static let version = "1.9.0"
+    static let version = "1.10.0"
 
     enum ParsedCommand: Equatable {
         case help

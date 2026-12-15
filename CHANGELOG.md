@@ -4,11 +4,16 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-15
+
 ### Added
+- **Standalone plate picker (#38, #40)**: switch between plates in a multi-plate `.3mf` without leaving the viewer.
 - **Sliced Quick Look previews**: open the first available toolpath and use the plate arrows to load another on demand. `C` now also cycles through feature and filament colors. Bambu/Orca layer markers, configuration palettes, progress and tool changes are recognized; the info HUD shows plate estimates.
 - **Bambu plate data**: the standalone viewer reads a selected plate's embedded G-code. `threemf-cli thumbnail --plate N` supports sparse `.gcode.3mf` plate IDs. `info --bambu [--plate N]` returns print estimates, printer settings, warnings, filament slots and sequences without changing default `info` JSON. Spotlight adds print details to the existing description.
 
 ### Fixed
+- **CLI batch commands**: `batch info` and `batch validate` now await their work without blocking the main thread. Output stays in input order and uses the existing exit codes.
+- **Hard-edged models (#39)**: 3D previews and rendered thumbnails preserve sharp edges on CAD parts while keeping curved surfaces smooth. Meshes above 500,000 triangles retain the previous shading.
 - **Meshless sliced archives**: CLI `info` and `validate`, including batch commands, fall back to the first embedded plate when the archive has no mesh. Files with meshes keep their original report. Missing `--bambu` metadata is a file error (1), not a usage error (2).
 - **Finder thumbnails**: prefer the first plate across size variants, include unlit renders, and skip object-picking maps. Files without an embedded image can render a sliced toolpath. Render cache keys distinguish dimensions and display scale; invalid cached PNGs count as misses. Debug logs report hits, misses and evictions.
 - **Bambu assemblies and color**: nested external components keep their file-local IDs and transforms. Negative volumes, modifiers and support helpers are hidden; part overrides take precedence over object defaults. Extended paint states use Bambu's continuation nibbles. Split faces still display one dominant color.
@@ -21,12 +26,7 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 
 ## [1.9.0] - 2026-12-15
 
-### Added
-- **Plate picker in standalone app (#38, #40)**: opening a multi-plate `.3mf` in the standalone `threemf` window now shows an interactive plate picker to switch between plates, matching Quick Look preview behavior.
-
-### Fixed
-- **CLI batch commands**: `batch info` and `batch validate` now await their work without blocking the main thread. Output stays in input order and uses the existing exit codes.
-- **Ragged shading on hard-edged models (#39)**: 3D previews and rendered thumbnails gave every welded vertex one averaged normal, so on CAD-style parts the lighting from a wall bled across the sliver triangles of the adjacent flat face and edges looked torn. `SceneBuilder` now renders a crease-split copy of the mesh (`MeshData.splittingCreases`, 40° threshold, edge-connected smoothing groups, cooperative cancellation) so faces meeting at a sharp edge keep separate normals while curved surfaces stay smooth. Meshes above 500,000 triangles keep the previous smooth normals.
+The tagged build failed before publication. Its changes are included in 1.10.0.
 
 ## [1.8.0] - 2026-12-08
 
