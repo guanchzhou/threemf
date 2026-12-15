@@ -93,6 +93,22 @@ final class PreviewExtensionTests: XCTestCase {
         }
     }
 
+    func testSlicedProjectFromDisk() async throws {
+        guard let path = ProcessInfo.processInfo.environment["THREEMF_SLICED_FIXTURE"], !path.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_THREEMF_SLICED_FIXTURE to a sliced .gcode.3mf for xcodebuild.")
+        }
+        try await withHarness { h in
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: URL(fileURLWithPath: path))
+            let toolpath = try XCTUnwrap(vc.currentToolpath)
+            XCTAssertGreaterThan(toolpath.totalSegmentCount, 0)
+            let root = try XCTUnwrap(vc.currentSceneView?.scene?.rootNode)
+            XCTAssertNotNil(root.childNode(withName: "toolpath", recursively: false))
+            XCTAssertNil(vc.currentPlateImageView)
+        }
+    }
+
     func testSlicedArchivePrefersToolpathAndSwitchesSparsePlates() async throws {
         try await withHarness { h in
             let url = try makeArchive(entries: [
