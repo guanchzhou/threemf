@@ -16,6 +16,9 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 ### Performance
 - **Measurement**: Instruments signposts track Quick Look preparation and thumbnail replies, not on-screen presentation. The performance suite now covers sliced plates and an opt-in two-million-triangle STL parse (`THREEMF_PERF_LARGE=1`).
 
+### Security
+- **Threat model**: documented file entry points, trust boundaries, persisted data and the limits of existing parser controls in [THREAT_MODEL.md](THREAT_MODEL.md).
+
 ## [1.9.0] - 2026-12-15
 
 ### Added
