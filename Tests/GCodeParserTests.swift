@@ -524,6 +524,16 @@ final class GCodeParserTests: XCTestCase {
         XCTAssertEqual(toolpath.gcodeMetadata?.filamentColours, [SIMD4(1, 0, 0, 1), SIMD4(0, 1, 0, 1)])
     }
 
+    func testCRLFFilamentPaletteIncludesLastSlot() throws {
+        let program = [
+            "; CONFIG_BLOCK_START", "; filament_colour = #FF0000;#00FF00",
+            "; CONFIG_BLOCK_END", "T1", "G1 X1 E1",
+        ].joined(separator: "\r\n")
+        let path = try GCodeParser.parse(data: Data(program.utf8))
+        XCTAssertEqual(path.gcodeMetadata?.filamentColours, [SIMD4(1, 0, 0, 1), SIMD4(0, 1, 0, 1)])
+        XCTAssertEqual(path.segments.first?.filamentIndex, 2)
+    }
+
     func testZHeightMarkersWithoutExplicitLayerChanges() throws {
         let program = """
         ; Z_HEIGHT: 0.2

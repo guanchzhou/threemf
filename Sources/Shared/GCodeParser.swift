@@ -330,7 +330,8 @@ public enum GCodeParser {
                     continue
                 }
                 if base[p] == 0x3B {
-                    processCommentLine(lineStart, lineEnd)
+                    let commentEnd = base[lineEnd - 1] == 0x0D ? lineEnd - 1 : lineEnd
+                    processCommentLine(lineStart, commentEnd)
                     continue
                 }
 
