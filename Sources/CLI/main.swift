@@ -27,17 +27,7 @@ do {
             plate: plate
         )
     case let .batch(action, files):
-        let semaphore = DispatchSemaphore(value: 0)
-        var batchError: Error?
-        Task {
-            do { try await CLI.batch(action: action, files: files) }
-            catch { batchError = error }
-            semaphore.signal()
-        }
-        semaphore.wait()
-        if let batchError {
-            throw batchError
-        }
+        try await CLI.batch(action: action, files: files)
     }
 } catch let error as CLIError where error.isUsageError {
     let msg = UntrustedTextSanitizer.terminalSafe(error.localizedDescription)
