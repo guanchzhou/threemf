@@ -5,7 +5,7 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 ## [Unreleased]
 
 ### Fixed
-- **Ragged shading on hard-edged models**: 3D previews and rendered thumbnails gave every welded vertex one averaged normal, so on CAD-style parts the lighting from a wall bled across the sliver triangles of the adjacent flat face and edges looked torn. `SceneBuilder` now renders a crease-split copy of the mesh (`MeshData.splittingCreases`, 40° threshold) so faces meeting at a sharp edge keep separate normals while curved surfaces stay smooth. Meshes above 3,000,000 triangles keep the previous smooth normals.
+- **Ragged shading on hard-edged models**: 3D previews and rendered thumbnails gave every welded vertex one averaged normal, so on CAD-style parts the lighting from a wall bled across the sliver triangles of the adjacent flat face and edges looked torn. `SceneBuilder` now renders a crease-split copy of the mesh (`MeshData.splittingCreases`, 40° threshold) so faces meeting at a sharp edge keep separate normals while curved surfaces stay smooth. Meshes above 500,000 triangles keep the previous smooth normals.
 
 ## [1.8.0] - 2026-12-08
 

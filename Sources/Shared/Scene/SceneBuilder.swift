@@ -5,7 +5,8 @@ import simd
 public enum SceneBuilder {
     public static func buildScene(
         from mesh: MeshData,
-        precomputedBounds: BoundingBox? = nil
+        precomputedBounds: BoundingBox? = nil,
+        cancellation: ParseCancellation? = nil
     ) -> SCNScene {
         let scene = SCNScene()
 
@@ -14,7 +15,9 @@ public enum SceneBuilder {
         //
         // Shading uses a crease-split copy so hard edges keep separate normals per face;
         // bounds and framing below still use the original mesh.
-        let shaded = (mesh.normals?.isEmpty == false) ? mesh.splittingCreases() : mesh
+        let shaded = (mesh.normals?.isEmpty == false)
+            ? mesh.splittingCreases(cancellation: cancellation)
+            : mesh
         let vertexSource = makeFloatSource(shaded.vertices, semantic: .vertex)
         var sources = [vertexSource]
         if let normals = shaded.normals, !normals.isEmpty {

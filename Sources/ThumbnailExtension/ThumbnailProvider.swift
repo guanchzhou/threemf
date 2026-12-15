@@ -153,7 +153,12 @@ class ThumbnailProvider: QLThumbnailProvider {
                 }
             }
             try displayMesh.computeNormals(cancellation: cancellation)
-            renderSceneThumbnail(mesh: displayMesh, request: request, handler: handler)
+            try renderSceneThumbnail(
+                mesh: displayMesh,
+                request: request,
+                cancellation: cancellation,
+                handler: handler
+            )
         } catch {
             log.error("3MF thumbnail mesh parse failed: \(error.localizedDescription, privacy: .public)")
             handler(nil, error)
@@ -173,12 +178,18 @@ class ThumbnailProvider: QLThumbnailProvider {
         }
 
         do {
+            let cancellation = ParseCancellation(timeout: Self.parseTimeout)
             let mesh = try STLParser.parseMesh(
                 from: request.fileURL,
                 limits: .quickLook,
-                cancellation: ParseCancellation(timeout: Self.parseTimeout)
+                cancellation: cancellation
             )
-            renderSceneThumbnail(mesh: mesh, request: request, handler: handler)
+            try renderSceneThumbnail(
+                mesh: mesh,
+                request: request,
+                cancellation: cancellation,
+                handler: handler
+            )
         } catch {
             log.error("STL thumbnail parse failed: \(error.localizedDescription, privacy: .public)")
             handler(nil, error)
@@ -262,9 +273,11 @@ class ThumbnailProvider: QLThumbnailProvider {
     private func renderSceneThumbnail(
         mesh: MeshData,
         request: QLFileThumbnailRequest,
+        cancellation: ParseCancellation? = nil,
         handler: @escaping (QLThumbnailReply?, Error?) -> Void
-    ) {
-        let scene = SceneBuilder.buildScene(from: mesh)
+    ) throws {
+        let scene = SceneBuilder.buildScene(from: mesh, cancellation: cancellation)
+        try cancellation?.check()
         let size = thumbnailContextSize(for: request, cap: 512)
         let image = snapshotScene(scene, size: size)
 

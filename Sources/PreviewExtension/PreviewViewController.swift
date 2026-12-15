@@ -391,7 +391,12 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             try displayMesh.computeNormals(progress: normalProgress, cancellation: cancellation)
         }
         let stats = displayMesh.statistics()
-        let scene = SceneBuilder.buildScene(from: displayMesh, precomputedBounds: stats.boundingBox)
+        let scene = SceneBuilder.buildScene(
+            from: displayMesh,
+            precomputedBounds: stats.boundingBox,
+            cancellation: cancellation
+        )
+        try cancellation?.check()
         let hud = HUDStats(
             triangleCount: displayMesh.indices.count / 3,
             vertexCount: displayMesh.vertices.count,

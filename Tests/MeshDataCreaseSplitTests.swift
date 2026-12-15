@@ -93,4 +93,84 @@ struct MeshDataCreaseSplitTests {
         #expect(split.indices == mesh.indices)
         #expect(split.vertices.count == mesh.vertices.count)
     }
+
+    @Test("Mixed valid and out-of-range triangles leave indices intact without zero-rewriting")
+    func mixedValidAndInvalidTrianglesLeaveMeshUnchanged() {
+        let mesh = MeshData(
+            vertices: [simd_float3(0, 0, 0), simd_float3(1, 0, 0), simd_float3(0, 1, 0)],
+            indices: [0, 1, 2, 0, 1, 99]
+        )
+        let split = mesh.splittingCreases()
+        #expect(split.indices == mesh.indices)
+        #expect(split.vertices.count == mesh.vertices.count)
+    }
+
+    /// Builds a 3-face fan around `v0 = (0,0,0)` where consecutive faces share edges `(0,2)`
+    /// and `(0,3)` and have normals tilted approximately by `angles` degrees.
+    private static func threeFaceFan(faceNormalAnglesDegrees angles: [Double]) -> MeshData {
+        let n0 = simd_float3(Float(sin(angles[0] * .pi / 180)), 0, Float(cos(angles[0] * .pi / 180)))
+        let n1 = simd_float3(Float(sin(angles[1] * .pi / 180)), 0, Float(cos(angles[1] * .pi / 180)))
+        let a2 = angles[2] * .pi / 180
+        let n2 = simd_normalize(simd_float3(Float(sin(a2)), 0.15, Float(cos(a2))))
+
+        let e01 = simd_float3(0, 1, 0)
+        let e00 = simd_normalize(simd_cross(e01, n0))
+        var e12 = simd_normalize(simd_cross(n1, n2))
+        if simd_dot(simd_cross(e01, e12), n1) < 0 {
+            e12 = -e12
+        }
+        let e22 = simd_normalize(simd_cross(n2, e12))
+
+        return MeshData(
+            vertices: [simd_float3(0, 0, 0), e00, e01, e12, e22],
+            indices: [
+                0, 1, 2,
+                0, 2, 3,
+                0, 3, 4,
+            ]
+        )
+    }
+
+    @Test("Three-face smooth fan joins transitively into one smoothing group with no normal discontinuity")
+    func threeFaceFanSmoothsTransitively() throws {
+        // Adjacent dihedral angles are ~30° (<= 40° threshold), while face 0 vs face 2 is > 60° (> 40°).
+        // Edge-connected smoothing groups must keep all 3 corners at vertex 0 in one group.
+        let fan = Self.threeFaceFan(faceNormalAnglesDegrees: [0, 30, 60])
+        let split = fan.splittingCreases(angleDegrees: 40)
+        let normals = try #require(split.normals)
+
+        let idx0 = split.indices[0]
+        let idx1 = split.indices[3]
+        let idx2 = split.indices[6]
+        #expect(idx0 == idx1)
+        #expect(idx1 == idx2)
+        #expect(simd_dot(normals[Int(idx0)], normals[Int(idx1)]) > 0.99999)
+        #expect(simd_dot(normals[Int(idx1)], normals[Int(idx2)]) > 0.99999)
+    }
+
+    @Test("Three-face fan splits across a sharp crease while keeping the smooth side welded")
+    func threeFaceFanSplitsAtCrease() throws {
+        // Face 0–1 is 30° (smooth), face 1–2 is ~50° (hard crease at 40° threshold).
+        let fan = Self.threeFaceFan(faceNormalAnglesDegrees: [0, 30, 80])
+        let split = fan.splittingCreases(angleDegrees: 40)
+        let normals = try #require(split.normals)
+
+        let idx0 = split.indices[0]
+        let idx1 = split.indices[3]
+        let idx2 = split.indices[6]
+        #expect(idx0 == idx1)
+        #expect(idx2 != idx1)
+        let expectedFace2 = Self.faceNormal(fan, triangle: 2)
+        #expect(simd_dot(normals[Int(idx2)], expectedFace2) > 0.999)
+    }
+
+    @Test("Pre-cancelled token aborts crease splitting and returns mesh unchanged")
+    func cancelledTokenReturnsUnchanged() {
+        let cube = Self.weldedCube()
+        let token = ParseCancellation()
+        token.cancel()
+        let split = cube.splittingCreases(cancellation: token)
+        #expect(split.vertices.count == cube.vertices.count)
+        #expect(split.indices == cube.indices)
+    }
 }
