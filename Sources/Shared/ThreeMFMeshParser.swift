@@ -405,24 +405,24 @@ public enum ThreeMFMeshParser {
             let data: Data
         }
 
+        var allComponents = result.components
         var pendingComponents: [PendingComponent] = []
         var aliasTargetsByPath: [String: [String]] = [:]
         var attemptedPaths = Set<String>()
-        for comp in result.components {
-            try cancellation?.check()
-            guard neededObjectIds.contains(comp.objectId) || neededObjectIds.contains(comp.parentObjectId) else {
-                continue
-            }
+
+        func enqueueComponentPath(_ comp: ComponentRef) {
             guard let normalized = sanitizeComponentPath(comp.path) else {
-                log.error("Rejected suspicious component path: \(comp.path, privacy: .public)")
-                continue
+                if !comp.path.isEmpty {
+                    log.error("Rejected suspicious component path: \(comp.path, privacy: .public)")
+                }
+                return
             }
-            if objectMeshes[comp.objectId] != nil {
-                continue
+            if objectMeshes[Self.meshStorageKey(filePath: normalized, localObjectId: comp.objectId)] != nil {
+                return
             }
             guard attemptedPaths.insert(normalized).inserted else {
                 aliasTargetsByPath[normalized, default: []].append(comp.objectId)
-                continue
+                return
             }
             if let entry = archive.entry(normalized) {
                 pendingComponents.append(PendingComponent(
@@ -433,176 +433,219 @@ public enum ThreeMFMeshParser {
             }
         }
 
+        for comp in allComponents {
+            try cancellation?.check()
+            if neededObjectIds.contains(comp.objectId) { enqueueComponentPath(comp) }
+        }
+
         if !pendingComponents.isEmpty {
-            let totalComponents = pendingComponents.count
-            var nextIndex = 0
             var processedComponents = 0
+            var nextIndex = 0
+            for _ in 0 ..< maxComponentDepth {
+                let totalComponents = pendingComponents.count
+                let firstNestedComponent = allComponents.count
 
-            while nextIndex < totalComponents {
-                try cancellation?.check()
-                if remainingScanVertices == 0 || remainingScanTriangles == 0 {
-                    break
-                }
-
-                var batch: [ExtractedComponent] = []
-                var batchBytes = 0
-                while nextIndex < totalComponents, batch.count < maxComponentBatchCount {
-                    let item = pendingComponents[nextIndex]
-                    if !batch.isEmpty,
-                       batchBytes + Int(min(item.entry.uncompressedSize, UInt64(Int.max / 2))) > maxComponentBatchBytes
-                    {
+                while nextIndex < totalComponents {
+                    try cancellation?.check()
+                    if remainingScanVertices == 0 || remainingScanTriangles == 0 {
                         break
                     }
-                    nextIndex += 1
 
-                    let data: Data
-                    do {
-                        let baseDone = Float(processedComponents + batch.count) / Float(totalComponents)
+                    var batch: [ExtractedComponent] = []
+                    var batchBytes = 0
+                    while nextIndex < totalComponents, batch.count < maxComponentBatchCount {
+                        let item = pendingComponents[nextIndex]
+                        if !batch.isEmpty,
+                           batchBytes + Int(min(item.entry.uncompressedSize, UInt64(Int.max / 2))) >
+                           maxComponentBatchBytes
+                        {
+                            break
+                        }
+                        nextIndex += 1
+
+                        let data: Data
+                        do {
+                            let baseDone = Float(processedComponents + batch.count) / Float(totalComponents)
+                            let stepShare = 1.0 / Float(totalComponents)
+                            data = try extractCapped(
+                                archive,
+                                entry: item.entry,
+                                cap: singleEntryCap,
+                                budget: extractionBudget,
+                                cancellation: cancellation
+                            ) { fraction in
+                                progress?(0.8 * (baseDone + 0.5 * stepShare * fraction))
+                            }
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch ThreeMFMeshParserError.sizeLimitExceeded {
+                            throw ThreeMFMeshParserError.sizeLimitExceeded
+                        } catch {
+                            log.error(
+                                "Component extract failed for \(item.normalizedPath, privacy: .public): \(error.localizedDescription)"
+                            )
+                            continue
+                        }
+                        if !data.isEmpty {
+                            batchBytes += data.count
+                            batch.append(ExtractedComponent(
+                                normalizedPath: item.normalizedPath,
+                                primaryObjectId: item.primaryObjectId,
+                                data: data
+                            ))
+                        }
+                    }
+
+                    guard !batch.isEmpty else { continue }
+
+                    let scannedResults: [FastMeshScanner.ScanResult]
+                    if batch.count == 1 {
+                        var componentLimits = limits
+                        componentLimits.maxVertices = remainingScanVertices
+                        componentLimits.maxTriangles = remainingScanTriangles
+                        let baseDone = Float(processedComponents) / Float(totalComponents)
                         let stepShare = 1.0 / Float(totalComponents)
-                        data = try extractCapped(
-                            archive,
-                            entry: item.entry,
-                            cap: singleEntryCap,
-                            budget: extractionBudget,
-                            cancellation: cancellation
-                        ) { fraction in
-                            progress?(0.8 * (baseDone + 0.5 * stepShare * fraction))
-                        }
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch ThreeMFMeshParserError.sizeLimitExceeded {
-                        throw ThreeMFMeshParserError.sizeLimitExceeded
-                    } catch {
-                        log.error(
-                            "Component extract failed for \(item.normalizedPath, privacy: .public): \(error.localizedDescription)"
-                        )
-                        continue
-                    }
-                    if !data.isEmpty {
-                        batchBytes += data.count
-                        batch.append(ExtractedComponent(
-                            normalizedPath: item.normalizedPath,
-                            primaryObjectId: item.primaryObjectId,
-                            data: data
-                        ))
-                    }
-                }
-
-                guard !batch.isEmpty else { continue }
-
-                let scannedResults: [FastMeshScanner.ScanResult]
-                if batch.count == 1 {
-                    var componentLimits = limits
-                    componentLimits.maxVertices = remainingScanVertices
-                    componentLimits.maxTriangles = remainingScanTriangles
-                    let baseDone = Float(processedComponents) / Float(totalComponents)
-                    let stepShare = 1.0 / Float(totalComponents)
-                    let single = FastMeshScanner.scan(
-                        batch[0].data,
-                        limits: componentLimits,
-                        cancellation: cancellation,
-                        decodesColors: decodesColors
-                    ) { scanFraction in
-                        progress?(0.8 * (baseDone + (0.5 + 0.5 * scanFraction) * stepShare))
-                    }
-                    try cancellation?.check()
-                    scannedResults = [single]
-                } else {
-                    final class ParallelScanSlot: @unchecked Sendable {
-                        var result: FastMeshScanner.ScanResult?
-                    }
-                    let slots = (0 ..< batch.count).map { _ in ParallelScanSlot() }
-                    let batchSnapshot = batch
-                    let scanBudget = OSAllocatedUnfairLock(
-                        initialState: (vertices: remainingScanVertices, triangles: remainingScanTriangles)
-                    )
-                    let workerShare = scanBudget.withLock { state in
-                        let count = max(batchSnapshot.count, 1)
-                        return (
-                            max(1, state.vertices / count),
-                            max(1, state.triangles / count)
-                        )
-                    }
-                    var perWorkerLimits = limits
-                    perWorkerLimits.maxVertices = workerShare.0
-                    perWorkerLimits.maxTriangles = workerShare.1
-                    let workerLimits = perWorkerLimits
-                    let completedInBatch = OSAllocatedUnfairLock(initialState: 0)
-                    let baseCompleted = processedComponents
-                    nonisolated(unsafe) let progressLocal = progress
-
-                    DispatchQueue.concurrentPerform(iterations: batchSnapshot.count) { idx in
-                        if cancellation?.isCancelled == true {
-                            return
-                        }
-                        slots[idx].result = FastMeshScanner.scan(
-                            batchSnapshot[idx].data,
-                            limits: workerLimits,
+                        let single = FastMeshScanner.scan(
+                            batch[0].data,
+                            limits: componentLimits,
                             cancellation: cancellation,
                             decodesColors: decodesColors
+                        ) { scanFraction in
+                            progress?(0.8 * (baseDone + (0.5 + 0.5 * scanFraction) * stepShare))
+                        }
+                        try cancellation?.check()
+                        scannedResults = [single]
+                    } else {
+                        final class ParallelScanSlot: @unchecked Sendable {
+                            var result: FastMeshScanner.ScanResult?
+                        }
+                        let slots = (0 ..< batch.count).map { _ in ParallelScanSlot() }
+                        let batchSnapshot = batch
+                        let scanBudget = OSAllocatedUnfairLock(
+                            initialState: (vertices: remainingScanVertices, triangles: remainingScanTriangles)
                         )
-                        if let progressLocal {
-                            let doneInBatch = completedInBatch.withLock { count -> Int in
-                                count += 1
-                                return count
+                        let workerShare = scanBudget.withLock { state in
+                            let count = max(batchSnapshot.count, 1)
+                            return (
+                                max(1, state.vertices / count),
+                                max(1, state.triangles / count)
+                            )
+                        }
+                        var perWorkerLimits = limits
+                        perWorkerLimits.maxVertices = workerShare.0
+                        perWorkerLimits.maxTriangles = workerShare.1
+                        let workerLimits = perWorkerLimits
+                        let completedInBatch = OSAllocatedUnfairLock(initialState: 0)
+                        let baseCompleted = processedComponents
+                        nonisolated(unsafe) let progressLocal = progress
+
+                        DispatchQueue.concurrentPerform(iterations: batchSnapshot.count) { idx in
+                            if cancellation?.isCancelled == true {
+                                return
                             }
-                            let frac =
-                                (Float(baseCompleted) + 0.5 * Float(batchSnapshot.count) + 0.5 * Float(doneInBatch))
-                                    / Float(totalComponents)
-                            progressLocal(0.8 * frac)
+                            slots[idx].result = FastMeshScanner.scan(
+                                batchSnapshot[idx].data,
+                                limits: workerLimits,
+                                cancellation: cancellation,
+                                decodesColors: decodesColors
+                            )
+                            if let progressLocal {
+                                let doneInBatch = completedInBatch.withLock { count -> Int in
+                                    count += 1
+                                    return count
+                                }
+                                let frac =
+                                    (Float(baseCompleted) + 0.5 * Float(batchSnapshot.count) + 0.5 * Float(doneInBatch))
+                                        / Float(totalComponents)
+                                progressLocal(0.8 * frac)
+                            }
+                        }
+                        try cancellation?.check()
+                        scannedResults = slots.compactMap(\.result)
+                        guard scannedResults.count == batch.count else {
+                            throw CancellationError()
                         }
                     }
-                    try cancellation?.check()
-                    scannedResults = slots.compactMap(\.result)
-                    guard scannedResults.count == batch.count else {
-                        throw CancellationError()
+
+                    // Merge in deterministic component order while enforcing aggregate scan budgets.
+                    for (comp, compResult) in zip(batch, scannedResults) {
+                        try cancellation?.check()
+                        let filePath = comp.normalizedPath
+                        for key in compResult.objectMeshes.keys.sorted() {
+                            guard var meshVal = compResult.objectMeshes[key] else { continue }
+                            let storageKey = Self.meshStorageKey(filePath: filePath, localObjectId: key)
+                            if meshVal.vertices.count > remainingScanVertices {
+                                meshVal.vertices = Array(meshVal.vertices.prefix(remainingScanVertices))
+                            }
+                            let maxIndices = remainingScanTriangles * 3
+                            if meshVal.indices.count > maxIndices {
+                                meshVal.indices = Array(meshVal.indices.prefix(maxIndices))
+                                if meshVal.triangleMaterials.count > remainingScanTriangles {
+                                    meshVal.triangleMaterials = Array(
+                                        meshVal.triangleMaterials.prefix(remainingScanTriangles)
+                                    )
+                                }
+                            }
+                            guard !meshVal.vertices.isEmpty else { continue }
+                            if objectMeshes[storageKey] == nil {
+                                objectMeshes[storageKey] = meshVal
+                            }
+                            if let paint = compResult.objectPaintStates[key], objectPaintStates[storageKey] == nil {
+                                objectPaintStates[storageKey] = Array(paint.prefix(meshVal.indices.count / 3))
+                            }
+                            remainingScanVertices = max(0, remainingScanVertices - meshVal.vertices.count)
+                            remainingScanTriangles = max(0, remainingScanTriangles - (meshVal.indices.count / 3))
+                        }
+
+                        for nested in compResult.components {
+                            allComponents.append(ComponentRef(
+                                parentObjectId: Self.meshStorageKey(
+                                    filePath: filePath,
+                                    localObjectId: nested.parentObjectId
+                                ),
+                                objectId: nested.objectId,
+                                path: nested.path,
+                                transform: nested.transform
+                            ))
+                        }
+
+                        // Alias when the external file used a different internal `<object id>` than
+                        // the referencing `<component objectid="...">` (plus any duplicate refs).
+                        let primaryKey = Self.meshStorageKey(
+                            filePath: filePath,
+                            localObjectId: comp.primaryObjectId
+                        )
+                        if objectMeshes[primaryKey] == nil, compResult.components.isEmpty,
+                           compResult.objectMeshes.count == 1,
+                           let fallbackLocal = compResult.objectMeshes.keys.first,
+                           let fallbackMesh = objectMeshes[
+                               Self.meshStorageKey(filePath: filePath, localObjectId: fallbackLocal)
+                           ]
+                        {
+                            let targets = [comp.primaryObjectId] + (aliasTargetsByPath[comp.normalizedPath] ?? [])
+                            for targetLocal in targets {
+                                let targetKey = Self.meshStorageKey(filePath: filePath, localObjectId: targetLocal)
+                                if objectMeshes[targetKey] == nil {
+                                    objectMeshes[targetKey] = fallbackMesh
+                                    if let paint = objectPaintStates[
+                                        Self.meshStorageKey(filePath: filePath, localObjectId: fallbackLocal)
+                                    ] {
+                                        objectPaintStates[targetKey] = paint
+                                    }
+                                }
+                            }
+                        }
                     }
+
+                    processedComponents += batch.count
                 }
 
-                // Merge in deterministic component order while enforcing aggregate scan budgets.
-                for (comp, compResult) in zip(batch, scannedResults) {
+                guard remainingScanVertices > 0, remainingScanTriangles > 0 else { break }
+                for comp in allComponents.dropFirst(firstNestedComponent) {
                     try cancellation?.check()
-                    for key in compResult.objectMeshes.keys.sorted() {
-                        guard var meshVal = compResult.objectMeshes[key] else { continue }
-                        if meshVal.vertices.count > remainingScanVertices {
-                            meshVal.vertices = Array(meshVal.vertices.prefix(remainingScanVertices))
-                        }
-                        let maxIndices = remainingScanTriangles * 3
-                        if meshVal.indices.count > maxIndices {
-                            meshVal.indices = Array(meshVal.indices.prefix(maxIndices))
-                            if meshVal.triangleMaterials.count > remainingScanTriangles {
-                                meshVal.triangleMaterials = Array(
-                                    meshVal.triangleMaterials.prefix(remainingScanTriangles)
-                                )
-                            }
-                        }
-                        guard !meshVal.vertices.isEmpty else { continue }
-                        if objectMeshes[key] == nil {
-                            objectMeshes[key] = meshVal
-                        }
-                        if let paint = compResult.objectPaintStates[key], objectPaintStates[key] == nil {
-                            objectPaintStates[key] = Array(paint.prefix(meshVal.indices.count / 3))
-                        }
-                        remainingScanVertices = max(0, remainingScanVertices - meshVal.vertices.count)
-                        remainingScanTriangles = max(0, remainingScanTriangles - (meshVal.indices.count / 3))
-                    }
-
-                    // Alias when the external file used a different internal `<object id>` than
-                    // the referencing `<component objectid="...">` (plus any duplicate refs).
-                    if let fallbackKey = compResult.objectMeshes.keys.min(),
-                       let fallbackMesh = objectMeshes[fallbackKey]
-                    {
-                        let targets = [comp.primaryObjectId] + (aliasTargetsByPath[comp.normalizedPath] ?? [])
-                        for targetId in targets where objectMeshes[targetId] == nil {
-                            objectMeshes[targetId] = fallbackMesh
-                            if let paint = objectPaintStates[fallbackKey] {
-                                objectPaintStates[targetId] = paint
-                            }
-                        }
-                    }
+                    enqueueComponentPath(comp)
                 }
-
-                processedComponents += batch.count
+                if nextIndex == pendingComponents.count { break }
             }
         }
 
@@ -626,12 +669,10 @@ public enum ThreeMFMeshParser {
                 )
                 : nil
         )
-        let bambuColor = bambuConfig.hasColorAssignment
+        let bambuColor = bambuConfig.hasColorAssignment ||
+            (!bambuConfig.filamentColours.isEmpty && !objectPaintStates.isEmpty)
         let bambuHasPlates = !bambuConfig.objectPlateIndex.isEmpty
-        let bambuObjMaterial = bambuConfig.objectMaterialIndex
         let bambuObjPlate = bambuConfig.objectPlateIndex
-        let bambuPaletteCount = bambuConfig.filamentColours.count
-
         // Assemble: use build items (with transforms) if available,
         // otherwise just merge all meshes (sorted by id for determinism)
         var allVertices: [simd_float3] = []
@@ -650,7 +691,7 @@ public enum ThreeMFMeshParser {
         }
 
         if !result.buildItems.isEmpty {
-            let componentsByParent = Dictionary(grouping: result.components, by: \.parentObjectId)
+            let componentsByParent = Dictionary(grouping: allComponents, by: \.parentObjectId)
             var emissionBudget = maxEmissions
             for item in result.buildItems {
                 // Flatten the item's object into concrete sub-meshes, each with its fully
@@ -658,7 +699,8 @@ public enum ThreeMFMeshParser {
                 // Bambu/Orca case (object has its own mesh, no components) yields exactly one
                 // emission at `item.transform`, so this is behavior-preserving there.
                 let emissions = expandObject(
-                    objectId: item.objectId,
+                    localObjectId: item.objectId,
+                    filePath: nil,
                     transform: item.transform,
                     componentsByParent: componentsByParent,
                     objectMeshes: objectMeshes,
@@ -668,11 +710,23 @@ public enum ThreeMFMeshParser {
                 )
                 for emission in emissions {
                     try cancellation?.check()
-                    guard let mesh = objectMeshes[emission.meshObjectId] else { continue }
+                    var partId = emission.partId
+                    if emissions.count == 1, emission.meshKey == item.objectId,
+                       let parts = bambuConfig.objectParts[item.objectId], parts.count == 1
+                    {
+                        partId = parts[0].id
+                    }
+                    if !bambuConfig.shouldIncludePart(
+                        buildItemObjectId: item.objectId,
+                        partId: partId
+                    ) {
+                        continue
+                    }
+                    guard let mesh = objectMeshes[emission.meshKey] else { continue }
                     guard canAppend(verts: mesh.vertices.count, tris: mesh.indices.count / 3) else {
                         log
                             .error(
-                                "Skipping object \(emission.meshObjectId, privacy: .public) — would exceed aggregate caps"
+                                "Skipping mesh \(emission.meshKey, privacy: .public) — would exceed aggregate caps"
                             )
                         continue
                     }
@@ -706,13 +760,16 @@ public enum ThreeMFMeshParser {
 
                     let triBase = allIndices.count / 3
                     let objVertCount = mesh.vertices.count
-                    let baseMatIdx = bambuObjMaterial[item.objectId]
-                        ?? bambuObjMaterial[emission.meshObjectId]
-                        ?? -1
+                    let baseMatIdx = bambuConfig.resolveMaterialIndex(
+                        buildItemObjectId: item.objectId,
+                        partId: partId,
+                        meshObjectId: emission.partId,
+                        paintedExtruder: 0
+                    ) ?? -1
                     let plateIdx = bambuObjPlate[item.objectId]
-                        ?? bambuObjPlate[emission.meshObjectId]
+                        ?? bambuObjPlate[emission.partId]
                         ?? -1
-                    let paint = objectPaintStates[emission.meshObjectId]
+                    let paint = objectPaintStates[emission.meshKey]
                     if bambuColor || !mesh.triangleMaterials.isEmpty, allTriangleMats.count < triBase {
                         allTriangleMats.append(contentsOf: repeatElement(-1, count: triBase - allTriangleMats.count))
                     }
@@ -744,13 +801,9 @@ public enum ThreeMFMeshParser {
 
                         let srcTri = t / 3
                         if bambuColor {
-                            var mat = baseMatIdx
-                            if let paint, srcTri < paint.count {
-                                let state = paint[srcTri]
-                                if state >= 1, state - 1 < bambuPaletteCount {
-                                    mat = state - 1
-                                }
-                            }
+                            let painted = paint.flatMap { srcTri < $0.count ? $0[srcTri] : nil } ?? 0
+                            let mat = painted > 0 && painted <= bambuConfig.filamentColours.count
+                                ? painted - 1 : baseMatIdx
                             allTriangleMats.append(mat)
                         } else if !mesh.triangleMaterials.isEmpty {
                             let mat = srcTri < mesh.triangleMaterials.count ? mesh.triangleMaterials[srcTri] : -1
@@ -1071,39 +1124,59 @@ public enum ThreeMFMeshParser {
     /// bounds recursion on a malformed/circular file (belt-and-suspenders with the cycle set).
     private static let maxComponentDepth = 16
 
-    /// Flattens an object into the list of `(meshObjectId, transform)` to emit, resolving
-    /// `<component>` references recursively and composing their transforms. An object may
-    /// contribute its own mesh *and* components. Each component's transform maps the child
-    /// into this object's coordinate space, so it composes child-first with the inherited
-    /// transform. Depth-bounded and cycle-guarded so a circular reference can't recurse
-    /// without end. Replaces the old single-id resolver, which dropped every component
-    /// transform and rendered only the first sub-mesh.
+    /// Key for mesh maps when an `<object id>` may be scoped to an external `.model` zip entry.
+    private static func meshStorageKey(filePath: String?, localObjectId: String) -> String {
+        if let filePath, !filePath.isEmpty {
+            return "\(filePath)#\(localObjectId)"
+        }
+        return localObjectId
+    }
+
+    private struct MeshEmission {
+        let meshKey: String
+        let partId: String
+        let transform: [Float]
+    }
+
+    /// Compose transforms child-first, retaining the source document for local references.
     private static func expandObject(
-        objectId: String,
+        localObjectId: String,
+        filePath: String?,
         transform: [Float],
         componentsByParent: [String: [ComponentRef]],
         objectMeshes: [String: (vertices: [simd_float3], indices: [UInt32], triangleMaterials: [Int])],
         depth: Int,
         visiting: Set<String>,
         budget: inout Int
-    ) -> [(meshObjectId: String, transform: [Float])] {
-        guard budget > 0, depth < maxComponentDepth, !visiting.contains(objectId) else { return [] }
-        var out: [(meshObjectId: String, transform: [Float])] = []
+    ) -> [MeshEmission] {
+        let nodeKey = meshStorageKey(filePath: filePath, localObjectId: localObjectId)
+        guard budget > 0, depth < maxComponentDepth, !visiting.contains(nodeKey) else { return [] }
+        var out: [MeshEmission] = []
 
-        // The object's own mesh (if any) is emitted at the inherited transform.
-        if objectMeshes[objectId] != nil {
-            out.append((objectId, transform))
+        if objectMeshes[nodeKey] != nil {
+            out.append(MeshEmission(
+                meshKey: nodeKey,
+                partId: localObjectId,
+                transform: transform
+            ))
             budget -= 1
         }
 
         var childVisiting = visiting
-        childVisiting.insert(objectId)
-        for comp in componentsByParent[objectId] ?? [] {
+        childVisiting.insert(nodeKey)
+        for comp in componentsByParent[nodeKey] ?? [] {
             guard budget > 0 else { break }
             let composed = composeTransforms(comp.transform, transform)
             guard composed.allSatisfy(\.isFinite) else { continue }
+            let childPath = sanitizeComponentPath(comp.path)
+            let childFilePath: String? = if let childPath, !childPath.isEmpty {
+                childPath
+            } else {
+                filePath
+            }
             out.append(contentsOf: expandObject(
-                objectId: comp.objectId,
+                localObjectId: comp.objectId,
+                filePath: childFilePath,
                 transform: composed,
                 componentsByParent: componentsByParent,
                 objectMeshes: objectMeshes,

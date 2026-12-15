@@ -114,8 +114,53 @@ struct ThreeMFPlateColorTests {
     """
     private static let paintedProjectSettings = ##"{"filament_colour": ["#AA0000", "#00BB00"]}"##
 
-    @Test("Per-triangle paint_color overrides the object base color")
-    func paintOverride() throws {
+    @Test("Part-only and overriding extruders on a single mesh", arguments: [true, false])
+    func partExtruderOverridesObject(withObjectDefault: Bool) throws {
+        let singleObjectModel = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+         <resources>
+          <object id="5" type="model"><mesh>
+            <vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices>
+            <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+          </mesh></object>
+         </resources>
+         <build><item objectid="5"/></build>
+        </model>
+        """
+        let settings = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <config>
+         <object id="5">
+           \(withObjectDefault ? #"<metadata key="extruder" value="1"/>"# : "")
+           <part id="1" subtype="normal_part"><metadata key="extruder" value="2"/></part>
+         </object>
+        </config>
+        """
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("part-ext-\(UUID().uuidString)").appendingPathExtension("3mf")
+        let archive = try Archive(url: url, accessMode: .create, pathEncoding: nil)
+        func add(_ path: String, _ s: String) throws {
+            let data = Data(s.utf8)
+            try archive.addEntry(
+                with: path, type: .file, uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start ..< start + size)
+                }
+            )
+        }
+        try add("3D/3dmodel.model", singleObjectModel)
+        try add("Metadata/model_settings.config", settings)
+        try add("Metadata/project_settings.config", ##"{"filament_colour": ["#FF0000", "#00FF00"]}"##)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let mesh = try ThreeMFMeshParser.parseMesh(from: url)
+        #expect(mesh.triangleMaterials == [1]) // part extruder 2 → mat 1
+    }
+
+    @Test("Per-triangle paint works with or without object default", arguments: [true, false])
+    func paintOverride(withObjectDefault: Bool) throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("painted-\(UUID().uuidString)").appendingPathExtension("3mf")
         let archive = try Archive(url: url, accessMode: .create, pathEncoding: nil)
@@ -132,14 +177,12 @@ struct ThreeMFPlateColorTests {
             )
         }
         try add("3D/3dmodel.model", Self.paintedModel)
-        try add("Metadata/model_settings.config", Self.paintedModelSettings)
+        if withObjectDefault { try add("Metadata/model_settings.config", Self.paintedModelSettings) }
         try add("Metadata/project_settings.config", Self.paintedProjectSettings)
         defer { try? FileManager.default.removeItem(at: url) }
 
         let mesh = try ThreeMFMeshParser.parseMesh(from: url)
         #expect(mesh.materials.count == 2)
-        // Triangle 0 unpainted → base extruder 1 → mat 0 (#AA0000).
-        // Triangle 1 paint_color "8" → extruder 2 → mat 1 (#00BB00).
-        #expect(mesh.triangleMaterials == [0, 1])
+        #expect(mesh.triangleMaterials == [withObjectDefault ? 0 : -1, 1])
     }
 }

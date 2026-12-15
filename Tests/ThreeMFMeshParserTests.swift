@@ -869,6 +869,174 @@ class ThreeMFMeshParserTests: XCTestCase {
         XCTAssertEqual(ThreeMFExtractor.listPlates(from: url), [])
     }
 
+    func testComposeTransforms_isNotCommutative() {
+        // 90° Y rotation then +10 X (outer ∘ inner) vs the reverse — different composed translation.
+        let rotateY90: [Float] = [
+            0, 0, 1,
+            0, 1, 0,
+            -1, 0, 0,
+            0, 0, 0,
+        ]
+        let translateX10: [Float] = [
+            1, 0, 0,
+            0, 1, 0,
+            0, 0, 1,
+            10, 0, 0,
+        ]
+        let rotThenTrans = ThreeMFMeshParser.composeTransforms(rotateY90, translateX10)
+        let transThenRot = ThreeMFMeshParser.composeTransforms(translateX10, rotateY90)
+        XCTAssertNotEqual(rotThenTrans[9], transThenRot[9], accuracy: 0.001)
+    }
+
+    func testParse3MF_sameObjectIdInDifferentExternalFiles_bothResolve() throws {
+        let tinyMesh = { (x: String) in """
+        <object id="1" type="model"><mesh>
+          <vertices>
+            <vertex x="\(x)" y="0" z="0" /><vertex x="\(x)" y="1" z="0" /><vertex x="\(x)" y="0" z="1" />
+          </vertices>
+          <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+        </mesh></object>
+        """ }
+        let root = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+               xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+          <resources>
+            <object id="10" type="model">
+              <components>
+                <component objectid="1" p:path="/3D/Objects/a.model" />
+                <component objectid="1" p:path="/3D/Objects/b.model" transform="1 0 0 0 1 0 0 0 1 50 0 0" />
+              </components>
+            </object>
+          </resources>
+          <build><item objectid="10" /></build>
+        </model>
+        """
+        let aModel = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <resources>\(tinyMesh("0"))</resources>
+        </model>
+        """
+        let bModel = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <resources>\(tinyMesh("0"))</resources>
+        </model>
+        """
+        let url = try make3MFFile(entries: [
+            (path: "3D/3dmodel.model", content: XCTUnwrap(root.data(using: .utf8))),
+            (path: "3D/Objects/a.model", content: XCTUnwrap(aModel.data(using: .utf8))),
+            (path: "3D/Objects/b.model", content: XCTUnwrap(bModel.data(using: .utf8))),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let mesh = try ThreeMFMeshParser.parseMesh(from: url)
+        XCTAssertEqual(mesh.vertices.count, 6)
+        XCTAssertEqual(mesh.boundingBox.max.x, 50, accuracy: 0.01)
+    }
+
+    func testParse3MF_nestedExternalComponentGraph() throws {
+        let root = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+               xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+          <resources>
+            <object id="1" type="model">
+              <components>
+                <component objectid="2" p:path="/3D/Objects/outer.model" />
+              </components>
+            </object>
+          </resources>
+          <build><item objectid="1" /></build>
+        </model>
+        """
+        let outer = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+               xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+          <resources>
+            <object id="2" type="model">
+              <components>
+                <component objectid="3" p:path="/3D/Objects/leaf.model" />
+              </components>
+            </object>
+          </resources>
+        </model>
+        """
+        let leaf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <resources>
+            <object id="3" type="model"><mesh>
+              <vertices>
+                <vertex x="0" y="0" z="0" /><vertex x="1" y="0" z="0" /><vertex x="0" y="1" z="0" />
+              </vertices>
+              <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+            </mesh></object>
+          </resources>
+        </model>
+        """
+        let url = try make3MFFile(entries: [
+            (path: "3D/3dmodel.model", content: XCTUnwrap(root.data(using: .utf8))),
+            (path: "3D/Objects/outer.model", content: XCTUnwrap(outer.data(using: .utf8))),
+            (path: "3D/Objects/leaf.model", content: XCTUnwrap(leaf.data(using: .utf8))),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let mesh = try ThreeMFMeshParser.parseMesh(from: url)
+        XCTAssertEqual(mesh.vertices.count, 3)
+        XCTAssertEqual(mesh.indices.count, 3)
+    }
+
+    func testParse3MF_bambuPartSubtypeFilter_excludesNegativeVolumes() throws {
+        let model = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          <resources>
+            <object id="1" type="model"><mesh>
+              <vertices>
+                <vertex x="0" y="0" z="0" /><vertex x="1" y="0" z="0" /><vertex x="0" y="1" z="0" />
+              </vertices>
+              <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+            </mesh></object>
+            <object id="2" type="model"><mesh>
+              <vertices>
+                <vertex x="10" y="0" z="0" /><vertex x="11" y="0" z="0" /><vertex x="10" y="1" z="0" />
+              </vertices>
+              <triangles><triangle v1="0" v2="1" v3="2" /></triangles>
+            </mesh></object>
+            <object id="9" type="model">
+              <components>
+                <component objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
+                <component objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
+              </components>
+            </object>
+          </resources>
+          <build><item objectid="9" /></build>
+        </model>
+        """
+        let settings = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <config>
+          <object id="9">
+            <part id="1" subtype="normal_part" />
+            <part id="2" subtype="negative_part" />
+          </object>
+        </config>
+        """
+        let url = try make3MFFile(entries: [
+            (path: "3D/3dmodel.model", content: XCTUnwrap(model.data(using: .utf8))),
+            (path: "Metadata/model_settings.config", content: XCTUnwrap(settings.data(using: .utf8))),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let mesh = try ThreeMFMeshParser.parseMesh(from: url)
+        XCTAssertEqual(mesh.vertices.count, 3, "negative_part volume must not be emitted")
+        XCTAssertEqual(mesh.indices.count, 3)
+        XCTAssertEqual(mesh.boundingBox.max.x, 1, accuracy: 0.01)
+    }
+
     func testParse3MF_multiLevelComponentAndSharedExternalModelFile_resolvesAllObjects() throws {
         // Root build item (id=10) -> inline intermediate object (id=20) -> two components (id=1, id=2)
         // both stored inside the same external 3D/Objects/shared.model file.

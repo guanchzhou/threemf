@@ -102,6 +102,66 @@ struct BambuModelConfigTests {
         #expect(c.plates[0].objectIds == ["2", "4"])
     }
 
+    @Test("Parts capture subtype and part-level extruder without replacing object extruder")
+    func objectPartsParsed() {
+        let c = config()
+        let parts = c.objectParts["6"] ?? []
+        #expect(parts.count == 1)
+        #expect(parts[0].id == "1")
+        #expect(parts[0].subtype == "normal_part")
+        #expect(parts[0].extruder == 9)
+        #expect(c.objectExtruder["6"] == 1)
+    }
+
+    @Test("Preview excludes modifier-like part subtypes")
+    func previewExcludedSubtypes() {
+        #expect(BambuModelConfig.isPreviewExcludedPartSubtype("negative_part"))
+        #expect(BambuModelConfig.isPreviewExcludedPartSubtype("modifier_part"))
+        #expect(BambuModelConfig.isPreviewExcludedPartSubtype("support_blocker"))
+        #expect(BambuModelConfig.isPreviewExcludedPartSubtype("support_enforcer"))
+        #expect(!BambuModelConfig.isPreviewExcludedPartSubtype("normal_part"))
+    }
+
+    @Test("resolveMaterialIndex prefers paint, then valid part, then object extruder")
+    func resolveMaterialIndexOrdering() throws {
+        var c = config()
+        let painted = c.resolveMaterialIndex(
+            buildItemObjectId: "6",
+            partId: "1",
+            meshObjectId: "6",
+            paintedExtruder: 2
+        )
+        #expect(painted == 1) // extruder 2 → palette index 1
+
+        let partFallback = c.resolveMaterialIndex(
+            buildItemObjectId: "6",
+            partId: "1",
+            meshObjectId: "6",
+            paintedExtruder: 0
+        )
+        #expect(partFallback == 0) // Invalid part extruder 9 inherits object extruder 1.
+
+        let objectFallback = c.resolveMaterialIndex(
+            buildItemObjectId: "6",
+            partId: nil,
+            meshObjectId: "6",
+            paintedExtruder: 0
+        )
+        #expect(objectFallback == 0) // object extruder 1
+        _ = try #require(c.shouldIncludePart(buildItemObjectId: "6", partId: "1"))
+        let settings = """
+        <config>
+          <object id="9">
+            <part id="1" subtype="negative_part"/>
+            <part id="2" subtype="normal_part"/>
+          </object>
+        </config>
+        """
+        c = BambuModelConfig.parse(modelSettings: settings.data(using: .utf8), projectSettings: nil)
+        #expect(!c.shouldIncludePart(buildItemObjectId: "9", partId: "1"))
+        #expect(c.shouldIncludePart(buildItemObjectId: "9", partId: "2"))
+    }
+
     @Test("Object→extruder uses object-level metadata, not nested <part>")
     func objectExtruder() {
         let c = config()
@@ -156,6 +216,13 @@ struct BambuModelConfigTests {
         #expect(BambuModelConfig.decodePaintColor("0C") == 3)
         #expect(BambuModelConfig.decodePaintColor("1C") == 4)
         #expect(BambuModelConfig.decodePaintColor("3C") == 6)
+        #expect(BambuModelConfig.decodePaintColor("DC") == 16)
+        #expect(BambuModelConfig.decodePaintColor("EC") == 17)
+        #expect(BambuModelConfig.decodePaintColor("0FC") == 18)
+        #expect(BambuModelConfig.decodePaintColor("1FFC") == 34)
+        // One split, serialized right-to-left: slots 17 and 2, not a single extended leaf.
+        #expect(BambuModelConfig.decodePaintColor("8EC1") == 2)
+        #expect(BambuModelConfig.decodePaintColor("FC") == 0)
         // None / malformed → 0 (base).
         #expect(BambuModelConfig.decodePaintColor("") == 0)
         #expect(BambuModelConfig.decodePaintColor("zz") == 0)

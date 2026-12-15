@@ -30,23 +30,93 @@ public struct BambuModelConfig: Sendable, Hashable {
 
     /// Plates in display order (sorted by `plater_id`). Empty for single-plate / non-Bambu files.
     public let plates: [ResolvedPlate]
-    /// Object id → 1-based extruder index (from `<metadata key="extruder">`).
+    /// Object id → 1-based extruder index (from `<metadata key="extruder">` on `<object>`).
     public let objectExtruder: [String: Int]
+    /// Per-object parts from `<part id subtype>` in `model_settings.config`.
+    public let objectParts: [String: [ObjectPart]]
     /// Filament palette in extruder order (index 0 = extruder 1). RGBA in 0...1.
     public let filamentColours: [SIMD4<Float>]
+
+    /// One mesh volume under a Bambu `<object>` in `model_settings.config`.
+    public struct ObjectPart: Sendable, Hashable {
+        public let id: String
+        /// e.g. `normal_part`, `negative_part`, `modifier_part`, …
+        public let subtype: String
+        /// Optional 1-based extruder override when in palette range.
+        public let extruder: Int?
+
+        public init(id: String, subtype: String, extruder: Int? = nil) {
+            self.id = id
+            self.subtype = subtype
+            self.extruder = extruder
+        }
+    }
 
     public init(
         plates: [ResolvedPlate] = [],
         objectExtruder: [String: Int] = [:],
+        objectParts: [String: [ObjectPart]] = [:],
         filamentColours: [SIMD4<Float>] = []
     ) {
         self.plates = plates
         self.objectExtruder = objectExtruder
+        self.objectParts = objectParts
         self.filamentColours = filamentColours
     }
 
     public var isEmpty: Bool {
-        plates.isEmpty && objectExtruder.isEmpty && filamentColours.isEmpty
+        plates.isEmpty && objectExtruder.isEmpty && objectParts.isEmpty && filamentColours.isEmpty
+    }
+
+    /// Bambu part subtypes that are not physical print geometry and should not appear in preview.
+    public static func isPreviewExcludedPartSubtype(_ subtype: String) -> Bool {
+        switch subtype {
+        case "negative_part", "modifier_part", "support_blocker", "support_enforcer":
+            true
+        default:
+            false
+        }
+    }
+
+    /// Whether a meshed part referenced by `partId` under `buildItemObjectId` should be emitted.
+    /// Unknown or unlisted parts are included (generic fallback).
+    public func shouldIncludePart(buildItemObjectId: String, partId: String?) -> Bool {
+        guard let parts = objectParts[buildItemObjectId], !parts.isEmpty else { return true }
+        guard let partId else {
+            // Object-level mesh with no matching part entry — keep when any part is printable.
+            return parts.contains { !Self.isPreviewExcludedPartSubtype($0.subtype) }
+        }
+        guard let part = parts.first(where: { $0.id == partId }) else { return true }
+        return !Self.isPreviewExcludedPartSubtype(part.subtype)
+    }
+
+    /// Resolves a 0-based material index: painted extruder → valid part extruder → build-item object
+    /// extruder → mesh object id extruder. Returns nil when no palette assignment applies.
+    public func resolveMaterialIndex(
+        buildItemObjectId: String,
+        partId: String?,
+        meshObjectId: String,
+        paintedExtruder: Int
+    ) -> Int? {
+        guard !filamentColours.isEmpty else { return nil }
+        if paintedExtruder >= 1, paintedExtruder <= filamentColours.count {
+            return paintedExtruder - 1
+        }
+        if
+            let partId,
+            let part = objectParts[buildItemObjectId]?.first(where: { $0.id == partId }),
+            let ext = part.extruder,
+            ext >= 1, ext <= filamentColours.count
+        {
+            return ext - 1
+        }
+        if let ext = objectExtruder[buildItemObjectId], ext >= 1, ext <= filamentColours.count {
+            return ext - 1
+        }
+        if let ext = objectExtruder[meshObjectId], ext >= 1, ext <= filamentColours.count {
+            return ext - 1
+        }
+        return nil
     }
 
     // MARK: - Resolved lookups for the mesh pipeline
@@ -70,10 +140,14 @@ public struct BambuModelConfig: Sendable, Hashable {
         }
     }
 
-    /// True when there's enough information to color the mesh by object (a palette plus at
-    /// least one object→extruder assignment).
+    /// A palette plus at least one object or part assignment.
     public var hasColorAssignment: Bool {
-        !filamentColours.isEmpty && !objectExtruder.isEmpty
+        !filamentColours.isEmpty && (!objectExtruder.isEmpty || objectParts.values.contains { parts in
+            parts.contains { part in
+                guard let slot = part.extruder else { return false }
+                return slot > 0 && slot <= filamentColours.count
+            }
+        })
     }
 
     /// Object id → 0-based material index (extruder − 1), clamped to the palette range.
@@ -91,27 +165,34 @@ public struct BambuModelConfig: Sendable, Hashable {
 
     /// Parses the two Bambu config files. Either may be `nil` (absent from the archive).
     public static func parse(modelSettings: Data?, projectSettings: Data?) -> BambuModelConfig {
-        let (plates, extruders) = parseModelSettings(modelSettings)
+        let (plates, extruders, parts) = parseModelSettings(modelSettings)
         let colours = parseFilamentColours(projectSettings)
-        return BambuModelConfig(plates: plates, objectExtruder: extruders, filamentColours: colours)
+        return BambuModelConfig(
+            plates: plates,
+            objectExtruder: extruders,
+            objectParts: parts,
+            filamentColours: colours
+        )
     }
 
-    /// Parses `model_settings.config` (XML) into plates and object→extruder assignments.
-    private static func parseModelSettings(_ data: Data?) -> ([ResolvedPlate], [String: Int]) {
+    /// Parses `model_settings.config` (XML) into plates, object→extruder, and per-object parts.
+    private static func parseModelSettings(_ data: Data?)
+        -> ([ResolvedPlate], [String: Int], [String: [ObjectPart]])
+    {
         guard let data, !data.isEmpty,
               ThreeMFMeshParser.isSafeXMLForFoundationParser(data)
-        else { return ([], [:]) }
+        else { return ([], [:], [:]) }
         let delegate = ModelSettingsDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = false
         parser.shouldResolveExternalEntities = false
-        guard parser.parse(), !delegate.aborted else { return ([], [:]) }
+        guard parser.parse(), !delegate.aborted else { return ([], [:], [:]) }
         // Plates sorted by id so display order is deterministic and matches plater_id.
         let plates = delegate.plates
             .map { ResolvedPlate(id: $0.id, name: $0.name, objectIds: $0.objectIds) }
             .sorted { $0.id < $1.id }
-        return (plates, delegate.objectExtruder)
+        return (plates, delegate.objectExtruder, delegate.objectParts)
     }
 
     /// Parses `filament_colour` from `project_settings.config` (JSON). The value is an array
@@ -133,11 +214,11 @@ public struct BambuModelConfig: Sendable, Hashable {
     /// Decodes a Bambu/PrusaSlicer `paint_color` (a.k.a. `mmu_segmentation`) hex string into
     /// the dominant **extruder index (1-based)** painted on the triangle, or `0` for none/base.
     ///
-    /// Format (see brain `3mf-paint-color-encoding`): the hex is a little-endian bitstream —
+    /// Bambu Studio TriangleSelector::serialize writes a little-endian bitstream —
     /// process hex chars right-to-left, each nibble LSB-first. Per triangle: 2 bits = number of
     /// split sides (0 = leaf); a leaf then has 2 bits `sc` (`<3` → state, `==3` → 4-bit extended
-    /// `3+e`, `e==14` → 8-bit extended `17+v`). A split triangle has 2 bits `special_side` then
-    /// `nss+1` recursive children; we collect leaf states and return the most common painted one.
+    /// `3+e`, with each `F` adding 15 and continuing). A split triangle has 2 bits `special_side` then
+    /// `nss+1` recursive children; we return the dominant leaf extruder (not an exact sub-triangle map).
     static func decodePaintColor(_ hex: String) -> Int {
         if let result = hex.utf8.withContiguousStorageIfAvailable({ decodePaintColor(utf8: $0) }) {
             return result
@@ -223,11 +304,13 @@ public struct BambuModelConfig: Sendable, Hashable {
             if sc < 3 {
                 return sc
             }
-            let e = read(4)
-            if e == 14 {
-                return 17 + read(8)
+            var state = 3
+            while pos + 4 <= totalBits {
+                let digit = read(4)
+                state += digit
+                if digit != 15 { return state }
             }
-            return 3 + e
+            return 0
         }
         func decodeSubTree(depth: Int) {
             guard depth < 32, pos < totalBits else { return }
@@ -283,12 +366,17 @@ private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
 
     private(set) var plates: [PlateAcc] = []
     private(set) var objectExtruder: [String: Int] = [:]
+    private(set) var objectParts: [String: [BambuModelConfig.ObjectPart]] = [:]
     private(set) var aborted = false
 
     private var elementCount = 0
     private var stack: [String] = []
     private var currentObjectId: String?
     private var currentPlate: PlateAcc?
+    private var currentObjectPartList: [BambuModelConfig.ObjectPart] = []
+    private var currentPartId: String?
+    private var currentPartSubtype: String = "normal_part"
+    private var currentPartExtruder: Int?
 
     func parser(
         _ parser: XMLParser,
@@ -307,6 +395,11 @@ private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
         switch elementName {
         case "object":
             currentObjectId = attributeDict["id"]
+            currentObjectPartList = []
+        case "part":
+            currentPartId = attributeDict["id"]
+            currentPartSubtype = attributeDict["subtype"] ?? "normal_part"
+            currentPartExtruder = nil
         case "plate":
             currentPlate = PlateAcc(id: 0)
         case "metadata":
@@ -352,6 +445,10 @@ private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
             if key == "extruder", let oid = currentObjectId, let n = Int(value) {
                 objectExtruder[oid] = n
             }
+        case "part":
+            if key == "extruder", let n = Int(value) {
+                currentPartExtruder = n
+            }
         case "plate":
             if key == "plater_id", let id = Int(value), id >= 1, id <= 1024 {
                 currentPlate = PlateAcc(
@@ -382,7 +479,22 @@ private final class ModelSettingsDelegate: NSObject, XMLParserDelegate {
         }
         switch elementName {
         case "object":
+            if let oid = currentObjectId, !currentObjectPartList.isEmpty {
+                objectParts[oid] = currentObjectPartList
+            }
             currentObjectId = nil
+            currentObjectPartList = []
+        case "part":
+            if let pid = currentPartId {
+                currentObjectPartList.append(BambuModelConfig.ObjectPart(
+                    id: pid,
+                    subtype: currentPartSubtype,
+                    extruder: currentPartExtruder
+                ))
+            }
+            currentPartId = nil
+            currentPartSubtype = "normal_part"
+            currentPartExtruder = nil
         case "plate":
             if let plate = currentPlate, plate.id >= 1, plate.id <= 1024,
                plates.count < 256, !plates.contains(where: { $0.id == plate.id })
