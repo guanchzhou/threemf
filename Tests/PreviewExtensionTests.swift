@@ -138,6 +138,32 @@ final class PreviewExtensionTests: XCTestCase {
         }
     }
 
+    func testSingleLayerModeSurvivesPlateSwitch() async throws {
+        try await withHarness { h in
+            let layers = "; Z_HEIGHT: 0.2\nG1 X1 E1\n; Z_HEIGHT: 0.4\nG1 X2 E2\n"
+            let url = try makeArchive(entries: [
+                ("Metadata/plate_1.gcode", Data(layers.utf8)),
+                ("Metadata/plate_7.gcode", Data((layers + "; Z_HEIGHT: 0.6\nG1 X3 E3\n").utf8)),
+            ])
+            defer { try? FileManager.default.removeItem(at: url) }
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: url)
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "l", keyCode: 37)))
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "", keyCode: 124)))
+            await waitUntil { vc.currentToolpath?.layerCount == 3 }
+            XCTAssertEqual(vc.currentToolpath?.layerCount, 3)
+            let node = try XCTUnwrap(vc.currentSceneView?.scene?.rootNode.childNode(
+                withName: "toolpath",
+                recursively: false
+            ))
+            let buckets = node.childNodes.filter { $0.geometry != nil }
+            XCTAssertEqual(buckets.map(\.isHidden), [true, true, false])
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "l", keyCode: 37)))
+            XCTAssertEqual(buckets.map(\.isHidden), [false, false, false])
+        }
+    }
+
     func testSlicedFallbackAndRapidPlateChanges() async throws {
         try await withHarness { h in
             let fallback = try makeArchive(entries: [

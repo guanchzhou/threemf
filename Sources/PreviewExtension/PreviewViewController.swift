@@ -531,6 +531,9 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 scrubber.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
             ])
             layerScrubber = scrubber
+            if state.singleLayerOnly {
+                applyVisibleToolpathLayer(scrubber.currentLayer)
+            }
         }
 
         DispatchQueue.main.async { [weak scnView] in
