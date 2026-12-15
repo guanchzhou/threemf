@@ -30,10 +30,10 @@ class ThumbnailProvider: QLThumbnailProvider {
         _ handler: @escaping (QLThumbnailReply?, Error?) -> Void
     ) {
         let ext = request.fileURL.pathExtension.lowercased()
+        let renderKey = renderCacheExtraKey(for: request)
 
-        // Cache check — .3mf, .stl, and .gcode write a PNG to the cache after rendering,
-        // so a hit here saves the entire parse+render path on subsequent icon requests.
-        if let cached = ThumbnailCache.cachedValidatedPNG(for: request.fileURL),
+        // Rendered PNG cache — keyed by pixel size, layout, and scale (1× vs 2×).
+        if let cached = ThumbnailCache.cachedValidatedPNG(for: request.fileURL, extraKey: renderKey),
            let image = decodedThumbnail(cached, request: request)
         {
             renderImageThumbnail(image: image, request: request, handler: handler)
@@ -76,19 +76,10 @@ class ThumbnailProvider: QLThumbnailProvider {
                 outputSegmentBudget: GCodeParser.thumbnailSegmentBudget,
                 computesStatistics: false
             )
-            let scene = ToolpathSceneBuilder.buildTopDownScene(from: toolpath)
-            let size = thumbnailContextSize(for: request, cap: 512)
-            let image = snapshotScene(scene, size: size)
-
-            let png = pngRepresentation(of: image)
-            let reply = QLThumbnailReply(contextSize: size) { () -> Bool in
-                image.draw(in: CGRect(origin: .zero, size: size))
-                return true
-            }
-            handler(reply, nil)
-            if let png {
-                scheduleCacheStore(png, for: request.fileURL)
-            }
+            renderSnapshot(
+                ToolpathSceneBuilder.buildTopDownScene(from: toolpath),
+                request: request, renderCacheKey: renderCacheExtraKey(for: request), handler: handler
+            )
         } catch {
             log.error("G-code thumbnail parse failed: \(error.localizedDescription, privacy: .public)")
             handler(nil, error)
@@ -102,7 +93,7 @@ class ThumbnailProvider: QLThumbnailProvider {
         let cancellation = ParseCancellation(timeout: Self.parseTimeout)
         let archive: ThreeMFArchive
         do {
-            archive = try ThreeMFArchive(url: request.fileURL)
+            archive = try ThreeMFArchive(url: request.fileURL, cancellation: cancellation)
         } catch {
             log.error("Cannot open 3MF archive for thumbnail: \(error.localizedDescription, privacy: .public)")
             handler(nil, ThreeMFExtractorError.cannotOpenArchive)
@@ -110,6 +101,23 @@ class ThumbnailProvider: QLThumbnailProvider {
         }
 
         let maxPx = maxPixelSize(for: request)
+        let renderKey = renderCacheExtraKey(for: request)
+
+        if maxPx > 128, let embedded = ThumbnailCache.cachedValidatedPNG(
+               for: request.fileURL,
+               extraKey: ThumbnailCache.embeddedThumbnailExtraKey
+           ),
+           let image = SafePNGValidator.cgImage(fromPNG: embedded, maxPixelSize: maxPx)
+        {
+            renderImageThumbnail(
+                image: image,
+                request: request,
+                renderCacheKey: renderKey,
+                handler: handler
+            )
+            return
+        }
+
         // Try embedded PNG first (fast; prefers `plate_1_small.png` for <=128px Finder icons).
         if let imageData = try? ThreeMFExtractor.extractThumbnail(
                from: archive,
@@ -118,10 +126,16 @@ class ThumbnailProvider: QLThumbnailProvider {
            ),
            let image = SafePNGValidator.cgImage(fromPNG: imageData, maxPixelSize: maxPx)
         {
-            // Cache full-size embedded PNGs unconditionally; skip caching `_small` icon variants
-            // under the shared key so a later 512px Cover Flow request still gets crisp pixels.
-            let cachePNG = maxPx > 128 ? imageData : nil
-            renderImageThumbnail(image: image, request: request, cachePNG: cachePNG, handler: handler)
+            // Cache full-size embedded bytes under `embedded` only; skip `_small` variants so
+            // later large requests still unzip the crisp plate render once.
+            let embeddedData = maxPx > 128 ? imageData : nil
+            renderImageThumbnail(
+                image: image,
+                request: request,
+                renderCacheKey: renderKey,
+                embeddedCacheData: embeddedData,
+                handler: handler
+            )
             return
         }
 
@@ -136,6 +150,20 @@ class ThumbnailProvider: QLThumbnailProvider {
         }
 
         do {
+            if let plate = archive.gcodePlateNumbers.first,
+               let path = try? archive.parsePlateToolpath(
+                   plate, limits: .quickLook, cancellation: cancellation,
+                   outputSegmentBudget: GCodeParser.thumbnailSegmentBudget, computesStatistics: false
+               )
+            {
+                try cancellation.check()
+                renderSnapshot(
+                    ToolpathSceneBuilder.buildTopDownScene(from: path),
+                    request: request, renderCacheKey: renderKey, handler: handler
+                )
+                return
+            }
+            try cancellation.check()
             let fullMesh = try ThreeMFMeshParser.parseMesh(
                 from: archive,
                 limits: .quickLook,
@@ -159,6 +187,7 @@ class ThumbnailProvider: QLThumbnailProvider {
             try renderSceneThumbnail(
                 mesh: displayMesh,
                 request: request,
+                renderCacheKey: renderKey,
                 cancellation: cancellation,
                 handler: handler
             )
@@ -190,6 +219,7 @@ class ThumbnailProvider: QLThumbnailProvider {
             try renderSceneThumbnail(
                 mesh: mesh,
                 request: request,
+                renderCacheKey: renderCacheExtraKey(for: request),
                 cancellation: cancellation,
                 handler: handler
             )
@@ -215,10 +245,23 @@ class ThumbnailProvider: QLThumbnailProvider {
         return CGSize(width: max(1, w), height: max(1, h))
     }
 
-    private func scheduleCacheStore(_ png: Data, for url: URL) {
+    private func scheduleCacheStore(_ png: Data, for url: URL, extraKey: String = "") {
         DispatchQueue.global(qos: .utility).async {
-            ThumbnailCache.store(png, for: url)
+            ThumbnailCache.store(png, for: url, extraKey: extraKey)
         }
+    }
+
+    private func renderCacheExtraKey(for request: QLFileThumbnailRequest) -> String {
+        let maxPx = maxPixelSize(for: request)
+        let scale = request.scale.isFinite ? max(request.scale, 1) : 1
+        let maxSize = request.maximumSize
+        let w = maxSize.width.isFinite ? max(1, maxSize.width) : 1
+        let h = maxSize.height.isFinite ? max(1, maxSize.height) : 1
+        return ThumbnailCache.renderThumbnailExtraKey(
+            maxPixelSize: maxPx,
+            contextSize: CGSize(width: w, height: h),
+            scale: scale
+        )
     }
 
     /// Decodes at most the requested size in pixels so an embedded PNG near the 16 MP cap
@@ -230,7 +273,8 @@ class ThumbnailProvider: QLThumbnailProvider {
     private func renderImageThumbnail(
         image: CGImage,
         request: QLFileThumbnailRequest,
-        cachePNG: Data? = nil,
+        renderCacheKey: String? = nil,
+        embeddedCacheData: Data? = nil,
         handler: @escaping (QLThumbnailReply?, Error?) -> Void
     ) {
         let maxSize = request.maximumSize
@@ -268,19 +312,34 @@ class ThumbnailProvider: QLThumbnailProvider {
             return true
         }
         handler(reply, nil)
-        if let cachePNG {
-            scheduleCacheStore(cachePNG, for: request.fileURL)
+        if let renderCacheKey, let png = PNGDataEncoder.encode(image) {
+            scheduleCacheStore(png, for: request.fileURL, extraKey: renderCacheKey)
+        }
+        if let embeddedCacheData {
+            scheduleCacheStore(
+                embeddedCacheData,
+                for: request.fileURL,
+                extraKey: ThumbnailCache.embeddedThumbnailExtraKey
+            )
         }
     }
 
     private func renderSceneThumbnail(
         mesh: MeshData,
         request: QLFileThumbnailRequest,
+        renderCacheKey: String,
         cancellation: ParseCancellation? = nil,
         handler: @escaping (QLThumbnailReply?, Error?) -> Void
     ) throws {
         let scene = SceneBuilder.buildScene(from: mesh, cancellation: cancellation)
         try cancellation?.check()
+        renderSnapshot(scene, request: request, renderCacheKey: renderCacheKey, handler: handler)
+    }
+
+    private func renderSnapshot(
+        _ scene: SCNScene, request: QLFileThumbnailRequest, renderCacheKey: String,
+        handler: @escaping (QLThumbnailReply?, Error?) -> Void
+    ) {
         let size = thumbnailContextSize(for: request, cap: 512)
         let image = snapshotScene(scene, size: size)
 
@@ -291,7 +350,7 @@ class ThumbnailProvider: QLThumbnailProvider {
         }
         handler(reply, nil)
         if let png {
-            scheduleCacheStore(png, for: request.fileURL)
+            scheduleCacheStore(png, for: request.fileURL, extraKey: renderCacheKey)
         }
     }
 

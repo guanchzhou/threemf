@@ -51,26 +51,13 @@ public enum ThreeMFExtractor {
 
     private static let smallThumbnailPaths = [
         "Metadata/plate_1_small.png",
-        "Metadata/plate_2_small.png",
-        "Metadata/thumbnail_small.png",
-        "Auxiliaries/.thumbnails/thumbnail_small.png",
     ]
 
     private static let knownThumbnailPaths = [
         "Metadata/plate_1.png",
-        "Metadata/plate_2.png",
-        "Metadata/plate_3.png",
-        "Metadata/plate_4.png",
-        "Metadata/thumbnail.png",
+        "Metadata/plate_no_light_1.png",
+        "Metadata/plate_1_no_light.png",
         "Metadata/top_1.png",
-        "Metadata/top_2.png",
-        "Metadata/top_3.png",
-        "Metadata/top_4.png",
-        "Auxiliaries/.thumbnails/thumbnail_middle.png",
-        "Auxiliaries/.thumbnails/thumbnail_3mf.png",
-        "thumbnail/thumbnail1.png",
-        "thumbnail/thumbnail.png",
-        "3D/Metadata/thumbnail.png",
     ]
 
     public static func extractThumbnail(
@@ -135,28 +122,27 @@ public enum ThreeMFExtractor {
             try cancellation?.check()
             guard budget.remaining > 0 else { break }
             guard let entry = archive.entry(path) else { continue }
-            tried.insert(path)
+            tried.insert(entry.path)
             if let data = try attempt(entry) {
                 return data
             }
         }
 
-        // Fallback: any PNG in thumbnail-like directories, in central-directory order.
-        var candidates = 0
+        // Retain only the best candidates, preserving central-directory order for ties.
+        var candidates: [(rank: Int, entry: Entry)] = []
         for entry in archive.pngEntries {
             try cancellation?.check()
-            guard budget.remaining > 0 else { break }
-            let path = entry.path.lowercased()
-            guard path.hasPrefix("metadata/")
-                || path.hasPrefix("thumbnail/")
-                || path.hasPrefix("auxiliaries/.thumbnails/"),
-                !tried.contains(entry.path)
+            guard !tried.contains(entry.path),
+                  let rank = fallbackPriority(for: entry.path, preferredMaxPixelSize: preferredMaxPixelSize)
             else { continue }
-            candidates += 1
-            if candidates > maxFallbackCandidates {
-                break
-            }
-            tried.insert(entry.path)
+            let index = candidates.firstIndex { $0.rank > rank } ?? candidates.count
+            guard index < maxFallbackCandidates else { continue }
+            candidates.insert((rank, entry), at: index)
+            if candidates.count > maxFallbackCandidates { candidates.removeLast() }
+        }
+        for (_, entry) in candidates {
+            try cancellation?.check()
+            guard budget.remaining > 0 else { break }
             if let data = try attempt(entry) {
                 return data
             }
@@ -245,18 +231,14 @@ public enum ThreeMFExtractor {
     }
 
     static func listPlates(from archive: ThreeMFArchive) -> [PlateThumbnail] {
-        // One entry per real plate. Bambu emits several PNGs per plate
-        // (`plate_<N>.png`, `plate_<N>_small.png`, `plate_no_light_<N>.png`, `top_<N>.png`);
-        // only the canonical full-size render — basename exactly `plate_<N>.png` or, as a
-        // fallback, `top_<N>.png` — counts as a plate. Anything with an extra suffix is a variant.
-        // `kind` 0 = plate (preferred), 1 = top; we keep one path per plate index.
+        // Keep one render per plate, including plates with only an unlit or small variant.
         var byIndex: [Int: (kind: Int, path: String)] = [:]
 
         for entry in archive.pngEntries {
             let lower = entry.path.lowercased()
             guard lower.hasPrefix("metadata/") else { continue }
             let basename = String(lower.split(separator: "/").last ?? "")
-            guard let (kind, idx) = Self.plateKindAndIndex(basename: basename) else { continue }
+            guard let (kind, idx) = plateRender(basename, small: false) else { continue }
             guard entry.uncompressedSize <= UInt64(maxThumbnailSize) else { continue }
             // Prefer the `plate_` render over `top_` for the same index; keep the first of a kind.
             if let existing = byIndex[idx], existing.kind <= kind {
@@ -351,5 +333,40 @@ public enum ThreeMFExtractor {
             }
         }
         return nil
+    }
+
+    private static func plateRender(_ name: String, small: Bool) -> (Int, Int)? {
+        if let (kind, plate) = plateKindAndIndex(basename: name) {
+            return (kind == 0 ? 1 : 3, plate)
+        }
+        for (prefix, suffix, rank) in [
+            ("plate_no_light_", ".png", 2), ("plate_", "_no_light.png", 2),
+            ("plate_", "_small.png", small ? 0 : 4),
+        ] where name.hasPrefix(prefix) && name.hasSuffix(suffix) {
+            let digits = name.dropFirst(prefix.count).dropLast(suffix.count)
+            if let plate = Int(digits), (1 ... 1024).contains(plate), String(plate) == digits {
+                return (rank, plate)
+            }
+        }
+        return nil
+    }
+
+    private static func fallbackPriority(for path: String, preferredMaxPixelSize: Int?) -> Int? {
+        let lower = path.lowercased()
+        guard lower.hasPrefix("metadata/")
+            || lower.hasPrefix("thumbnail/") || lower == "3d/metadata/thumbnail.png"
+            || lower.hasPrefix("auxiliaries/.thumbnails/") else { return nil }
+        let basename = String(lower.split(separator: "/").last ?? "")
+        if basename.hasPrefix("pick_") { return nil }
+
+        let small = (preferredMaxPixelSize ?? Int.max) <= 128
+        if let (kind, plate) = plateRender(basename, small: small) {
+            return kind == 4 ? 20000 + plate : 5 * plate + kind
+        }
+        if basename == "thumbnail_small.png" { return small ? 9000 : 30000 }
+        if basename == "thumbnail.png" { return 10000 }
+        if basename == "thumbnail_middle.png" { return 10001 }
+        if basename.contains("thumbnail") { return 10002 }
+        return 40000
     }
 }

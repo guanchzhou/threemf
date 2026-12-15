@@ -13,6 +13,12 @@ import os
 /// Cache hits avoid the full 3MF unzip + ZIP-walk + PNG decode round-trip, which is the
 /// dominant cost for an embedded-thumbnail-only render path.
 public enum ThumbnailCache {
+    /// Extra cache slot for the raw embedded PNG bytes extracted from a `.3mf` archive (Finder icons).
+    /// Distinct from Finder rendered thumbnails keyed via ``renderThumbnailExtraKey(maxPixelSize:contextSize:scale:)``.
+    public static let embeddedThumbnailExtraKey = "embedded"
+
+    private static let log = Logger(subsystem: "com.andreymaltsev.3mf-quicklook", category: "ThumbnailCache")
+
     /// Subdirectory within the extension's Caches folder.
     private static let subdirectory = "ThumbnailCache"
 
@@ -27,6 +33,9 @@ public enum ThumbnailCache {
         var trackedBytes: Int?
         var storesSinceScan = 0
         var directoryScanCount = 0
+        var hits = 0
+        var misses = 0
+        var evictions = 0
     }
 
     /// Test isolation: production never sets this. Lets tests use a temp directory and a
@@ -53,12 +62,26 @@ public enum ThumbnailCache {
     /// plate for Bambu 3MFs) without aliasing — the key combines source path/size/mtime
     /// with the extra string.
     public static func cachedThumbnail(for url: URL, extraKey: String = "") -> Data? {
-        guard let key = cacheKey(for: url, extraKey: extraKey) else { return nil }
+        read(for: url, extraKey: extraKey, validatePNG: false)
+    }
+
+    /// Stores a hit only when the bytes are usable by the caller.
+    private static func read(for url: URL, extraKey: String, validatePNG: Bool) -> Data? {
+        guard let key = cacheKey(for: url, extraKey: extraKey) else {
+            recordMiss()
+            return nil
+        }
         var file = cacheFileURL(for: key)
         guard let data = try? BoundedFileReader.dataContents(
             of: file,
             maxByteCount: maxCachedEntryBytes
         ) else {
+            recordMiss()
+            return nil
+        }
+        if validatePNG, (try? SafePNGValidator.validatePNGData(data)) == nil {
+            try? FileManager.default.removeItem(at: file)
+            recordMiss()
             return nil
         }
         // APFS mounts with `noatime` by default; update `contentAccessDate` explicitly on
@@ -66,19 +89,13 @@ public enum ThumbnailCache {
         var values = URLResourceValues()
         values.contentAccessDate = Date()
         try? file.setResourceValues(values)
+        recordHit()
         return data
     }
 
     /// Returns cached PNG bytes only after `SafePNGValidator` accepts them; drops corrupt entries.
     public static func cachedValidatedPNG(for url: URL, extraKey: String = "") -> Data? {
-        guard let key = cacheKey(for: url, extraKey: extraKey),
-              let data = cachedThumbnail(for: url, extraKey: extraKey) else { return nil }
-        guard (try? SafePNGValidator.validatePNGData(data)) != nil else {
-            let file = cacheFileURL(for: key)
-            try? FileManager.default.removeItem(at: file)
-            return nil
-        }
-        return data
+        read(for: url, extraKey: extraKey, validatePNG: true)
     }
 
     /// Stores PNG data for `url`. Best-effort: errors are silently ignored (the worst case
@@ -127,6 +144,7 @@ public enum ThumbnailCache {
         if totalBytes > cap {
             // Oldest-accessed first.
             let oldestFirst = stats.sorted { $0.accessed < $1.accessed }
+            var removed = 0
             for entry in oldestFirst {
                 if totalBytes <= cap {
                     break
@@ -134,9 +152,13 @@ public enum ThumbnailCache {
                 do {
                     try fm.removeItem(at: entry.url)
                     totalBytes -= entry.size
+                    removed += 1
                 } catch {
                     continue
                 }
+            }
+            if removed > 0 {
+                recordEvictions(removed)
             }
         }
         recordDirectoryScan(directory: dir, totalBytes: totalBytes)
@@ -209,6 +231,48 @@ public enum ThumbnailCache {
 
     static var testDirectoryScanCount: Int {
         runtime.withLock { $0.directoryScanCount }
+    }
+
+    static var testCacheHits: Int {
+        runtime.withLock { $0.hits }
+    }
+
+    static var testCacheMisses: Int {
+        runtime.withLock { $0.misses }
+    }
+
+    static var testCacheEvictions: Int {
+        runtime.withLock { $0.evictions }
+    }
+
+    private static func recordHit() {
+        let hits = runtime.withLock { state in
+            state.hits += 1
+            return state.hits
+        }
+        log.debug("cache hits=\(hits, privacy: .public)")
+    }
+
+    private static func recordMiss() {
+        let misses = runtime.withLock { state in
+            state.misses += 1
+            return state.misses
+        }
+        log.debug("cache misses=\(misses, privacy: .public)")
+    }
+
+    private static func recordEvictions(_ count: Int) {
+        runtime.withLock { $0.evictions += count }
+        log.debug("cache evicted \(count, privacy: .public) file(s)")
+    }
+
+    /// Builds a stable extra key for a rendered Finder thumbnail (pixel size + layout + scale).
+    static func renderThumbnailExtraKey(
+        maxPixelSize: Int,
+        contextSize: CGSize,
+        scale: CGFloat
+    ) -> String {
+        "render:\(maxPixelSize):\(contextSize.width)x\(contextSize.height)@\(scale)"
     }
 
     private static func cacheDirectory() -> URL {

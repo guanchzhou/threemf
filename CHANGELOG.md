@@ -9,6 +9,7 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 - **Bambu plate data**: the standalone viewer reads a selected plate's embedded G-code. `threemf-cli thumbnail --plate N` supports sparse `.gcode.3mf` plate IDs. `info --bambu [--plate N]` returns print estimates, printer settings, warnings, filament slots and sequences without changing default `info` JSON. Spotlight adds print details to the existing description.
 
 ### Fixed
+- **Finder thumbnails**: prefer the first plate across size variants, include unlit renders, and skip object-picking maps. Files without an embedded image can render a sliced toolpath. Render cache keys distinguish dimensions and display scale; invalid cached PNGs count as misses. Debug logs report hits, misses and evictions.
 - **Bambu assemblies and color**: nested external components keep their file-local IDs and transforms. Negative volumes, modifiers and support helpers are hidden; part overrides take precedence over object defaults. Extended paint states use Bambu's continuation nibbles. Split faces still display one dominant color.
 
 ## [1.9.0] - 2026-12-15

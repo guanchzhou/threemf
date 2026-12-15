@@ -283,6 +283,105 @@ final class ArchiveHardeningTests: XCTestCase {
         }
     }
 
+    func testExtractThumbnail_prefersSmallVariantsOnlyAt128pxOrBelow() throws {
+        let smallPNG = try encodedImage(type: .png, width: 2, height: 2)
+        let largePNG = try encodedImage(type: .png, width: 8, height: 8)
+        let smallFirst = try writeStoredZip([
+            (path: "Metadata/plate_1_small.png", content: smallPNG),
+            (path: "Metadata/plate_1.png", content: largePNG),
+        ])
+        defer { try? FileManager.default.removeItem(at: smallFirst) }
+        XCTAssertEqual(
+            try ThreeMFExtractor.extractThumbnail(from: smallFirst, preferredMaxPixelSize: 128),
+            smallPNG
+        )
+        XCTAssertEqual(
+            try ThreeMFExtractor.extractThumbnail(from: smallFirst, preferredMaxPixelSize: 129),
+            largePNG
+        )
+
+        let largeFirst = try writeStoredZip([
+            (path: "Metadata/plate_1.png", content: largePNG),
+            (path: "Metadata/plate_1_small.png", content: smallPNG),
+        ])
+        defer { try? FileManager.default.removeItem(at: largeFirst) }
+        XCTAssertEqual(
+            try ThreeMFExtractor.extractThumbnail(from: largeFirst, preferredMaxPixelSize: 128),
+            smallPNG
+        )
+        XCTAssertEqual(
+            try ThreeMFExtractor.extractThumbnail(from: largeFirst, preferredMaxPixelSize: 129),
+            largePNG
+        )
+    }
+
+    func testPrimaryPlateBeatsLaterPlatesAndSelectionMaps() throws {
+        let other = try encodedImage(type: .png, width: 8, height: 8)
+        for path in ["plate_1", "plate_1_no_light", "plate_no_light_1", "top_1"] {
+            let url = try writeStoredZip([
+                (path: "Metadata/pick_1.png", content: other),
+                (path: "Metadata/plate_2_small.png", content: other),
+                (path: "Metadata/plate_2.png", content: other),
+                (path: "Metadata/\(path).png", content: TestPNG.tiny1x1),
+            ])
+            defer { try? FileManager.default.removeItem(at: url) }
+            for size in [64, 512] {
+                XCTAssertEqual(
+                    try ThreeMFExtractor.extractThumbnail(from: url, preferredMaxPixelSize: size),
+                    TestPNG.tiny1x1
+                )
+            }
+            XCTAssertEqual(ThreeMFExtractor.listPlates(from: url).map(\.index), [1, 2])
+        }
+    }
+
+    func testAuxiliaryThumbnailSurvivesPickOnlyMetadata() throws {
+        let url = try writeStoredZip([
+            (path: "Metadata/pick_1.png", content: encodedImage(type: .png, width: 8, height: 8)),
+            (path: "Auxiliaries/.thumbnails/thumbnail_middle.png", content: TestPNG.tiny1x1),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(try ThreeMFExtractor.extractThumbnail(from: url), TestPNG.tiny1x1)
+    }
+
+    func testExtractThumbnail_fallbackSkipsPickMaps() throws {
+        let url = try writeStoredZip([
+            (path: "Metadata/pick_1.png", content: encodedImage(type: .png, width: 4, height: 4)),
+            (path: "Metadata/plate_2.png", content: TestPNG.tiny1x1),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        XCTAssertEqual(try ThreeMFExtractor.extractThumbnail(from: url), TestPNG.tiny1x1)
+    }
+
+    func testExtractThumbnail_fallbackPrefersPlate1OverLaterPlates() throws {
+        let url = try writeStoredZip([
+            (path: "Metadata/a_noise.png", content: Data("not-a-png".utf8)),
+            (path: "Metadata/plate_3.png", content: encodedImage(type: .png, width: 6, height: 6)),
+            (path: "Metadata/z_last.png", content: encodedImage(type: .png, width: 5, height: 5)),
+            (path: "Metadata/plate_1.png", content: TestPNG.tiny1x1),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        XCTAssertEqual(try ThreeMFExtractor.extractThumbnail(from: url), TestPNG.tiny1x1)
+    }
+
+    func testExtractThumbnail_sparsePlateIndices_listPlatesSkipsGaps() throws {
+        let plate3 = try encodedImage(type: .png, width: 7, height: 7)
+        let url = try writeStoredZip([
+            (path: "Metadata/plate_1.png", content: TestPNG.tiny1x1),
+            (path: "Metadata/plate_3.png", content: plate3),
+            (path: "Metadata/plate_3_small.png", content: encodedImage(type: .png, width: 3, height: 3)),
+            (path: "Metadata/pick_3.png", content: encodedImage(type: .png, width: 4, height: 4)),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let plates = ThreeMFExtractor.listPlates(from: url)
+        XCTAssertEqual(plates.map(\.index), [1, 3])
+        XCTAssertEqual(plates[1].path, "Metadata/plate_3.png")
+        XCTAssertEqual(try ThreeMFExtractor.extractThumbnail(from: url), TestPNG.tiny1x1)
+    }
+
     func testExtractThumbnail_respectsLoweredFallbackCandidateCap() throws {
         var entries: [(path: String, content: Data)] = (0 ..< ThreeMFExtractor.maxFallbackCandidates).map { i in
             (path: "Metadata/bad_\(i).png", content: Data("not-a-png".utf8))

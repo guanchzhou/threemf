@@ -194,6 +194,75 @@ final class ThumbnailCacheTests: XCTestCase {
         XCTAssertNil(ThumbnailCache.cachedThumbnail(for: linkURL))
     }
 
+    func testExtraKey_separatesRenderSizeAndAspect() throws {
+        let url = try makeSourceFile(ext: "3mf")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let icon = Data([0x01])
+        let cover = Data([0x02])
+        let wide = Data([0x03])
+        ThumbnailCache.store(icon, for: url, extraKey: "render:128:256000x256000@2000")
+        ThumbnailCache.store(cover, for: url, extraKey: "render:512:512000x512000@2000")
+        ThumbnailCache.store(wide, for: url, extraKey: "render:512:640000x480000@2000")
+        ThumbnailCache.store(png, for: url, extraKey: "embedded")
+
+        XCTAssertEqual(
+            ThumbnailCache.cachedThumbnail(for: url, extraKey: "render:128:256000x256000@2000"),
+            icon
+        )
+        XCTAssertEqual(
+            ThumbnailCache.cachedThumbnail(for: url, extraKey: "render:512:512000x512000@2000"),
+            cover
+        )
+        XCTAssertEqual(
+            ThumbnailCache.cachedThumbnail(for: url, extraKey: "render:512:640000x480000@2000"),
+            wide
+        )
+        XCTAssertEqual(ThumbnailCache.cachedThumbnail(for: url, extraKey: "embedded"), png)
+        XCTAssertNil(ThumbnailCache.cachedThumbnail(for: url))
+    }
+
+    func testCacheStatistics_recordHitMissAndEviction() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cache-stats-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = try makeSourceFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        try ThumbnailCache.withIsolatedCache(directory: dir, maxBytes: 90) {
+            XCTAssertEqual(ThumbnailCache.testCacheHits, 0)
+            XCTAssertEqual(ThumbnailCache.testCacheMisses, 0)
+
+            XCTAssertNil(ThumbnailCache.cachedThumbnail(for: url))
+            XCTAssertEqual(ThumbnailCache.testCacheMisses, 1)
+
+            ThumbnailCache.store(Data(repeating: 0xAA, count: 40), for: url)
+            XCTAssertEqual(ThumbnailCache.cachedThumbnail(for: url)?.count, 40)
+            XCTAssertEqual(ThumbnailCache.testCacheHits, 1)
+
+            let b = try makeSourceFile(content: "b")
+            let c = try makeSourceFile(content: "c")
+            defer {
+                try? FileManager.default.removeItem(at: b)
+                try? FileManager.default.removeItem(at: c)
+            }
+            var oldest = try FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )[0]
+            var stale = URLResourceValues()
+            stale.contentAccessDate = Date.distantPast
+            try oldest.setResourceValues(stale)
+            let evictionsBefore = ThumbnailCache.testCacheEvictions
+            ThumbnailCache.store(Data(repeating: 0xBB, count: 40), for: b)
+            ThumbnailCache.store(Data(repeating: 0xCC, count: 40), for: c)
+            XCTAssertGreaterThan(ThumbnailCache.testCacheEvictions, evictionsBefore)
+        }
+    }
+
     func testCachedValidatedPNG_rejectsPoisonedCacheFile() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("cache-poison-\(UUID().uuidString)", isDirectory: true)
@@ -220,6 +289,8 @@ final class ThumbnailCacheTests: XCTestCase {
             try Data([0x00, 0x01, 0x02, 0x03]).write(to: cacheFile)
 
             XCTAssertNil(ThumbnailCache.cachedValidatedPNG(for: url))
+            XCTAssertEqual(ThumbnailCache.testCacheHits, 2)
+            XCTAssertEqual(ThumbnailCache.testCacheMisses, 1)
             XCTAssertFalse(FileManager.default.fileExists(atPath: cacheFile.path))
         }
     }
