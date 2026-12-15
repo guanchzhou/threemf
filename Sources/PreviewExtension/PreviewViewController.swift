@@ -5,6 +5,7 @@ import SceneKit
 import simd
 
 private let log = Logger(subsystem: "com.andreymaltsev.3mf-quicklook", category: "preview")
+private let previewSignposts = OSSignposter(subsystem: "com.andreymaltsev.3mf-quicklook", category: .pointsOfInterest)
 
 /// The one `ThreeMFArchive` opened for a previewed file. `ThreeMFArchive` is not thread-safe,
 /// so the archive is opened and used only on `queue`.
@@ -288,6 +289,14 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 
     func preparePreviewOfFile(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
+        let interval = previewSignposts.beginInterval("Preview preparation", id: previewSignposts.makeSignpostID())
+        prepareContent(at: url) { error in
+            previewSignposts.endInterval("Preview preparation", interval)
+            handler(error)
+        }
+    }
+
+    private func prepareContent(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
         let load = beginPreviewLoad(preservingArchiveSession: false)
         let loadGeneration = load.generation
         let cancellation = load.cancellation

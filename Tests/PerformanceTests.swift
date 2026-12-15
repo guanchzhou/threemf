@@ -74,6 +74,20 @@ final class PerformanceTests: XCTestCase {
         )
     }
 
+    /// Run with `THREEMF_PERF_LARGE=1 swift test -c release --filter testTwoMillionTriangleSTL`.
+    func testTwoMillionTriangleSTL() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["THREEMF_PERF_LARGE"] == "1")
+        let count = 2_000_000
+        let url = try writeBinarySTL(triangles: count)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let start = CFAbsoluteTimeGetCurrent()
+        let mesh = try STLParser.parseMesh(from: url, limits: .quickLook, computesNormals: false)
+        let seconds = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertEqual(mesh.indices.count, count * 3)
+        XCTAssertLessThan(seconds, 5)
+        print("STL triangles=\(count) parse_seconds=\(seconds)")
+    }
+
     func testParse3MF_smallBudget() throws {
         let start = CFAbsoluteTimeGetCurrent()
         _ = try ThreeMFMeshParser.parseMesh(from: small3MF)

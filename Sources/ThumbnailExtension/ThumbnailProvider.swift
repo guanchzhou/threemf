@@ -5,6 +5,7 @@ import QuickLookThumbnailing
 import SceneKit
 
 private let log = Logger(subsystem: "com.andreymaltsev.3mf-quicklook", category: "thumbnail")
+private let thumbnailSignposts = OSSignposter(subsystem: "com.andreymaltsev.3mf-quicklook", category: .pointsOfInterest)
 
 class ThumbnailProvider: QLThumbnailProvider {
     /// Skip 3D rendering when no embedded PNG is available and the source file is huge.
@@ -27,8 +28,13 @@ class ThumbnailProvider: QLThumbnailProvider {
 
     override func provideThumbnail(
         for request: QLFileThumbnailRequest,
-        _ handler: @escaping (QLThumbnailReply?, Error?) -> Void
+        _ completion: @escaping (QLThumbnailReply?, Error?) -> Void
     ) {
+        let interval = thumbnailSignposts.beginInterval("Thumbnail reply", id: thumbnailSignposts.makeSignpostID())
+        let handler: (QLThumbnailReply?, Error?) -> Void = { reply, error in
+            thumbnailSignposts.endInterval("Thumbnail reply", interval)
+            completion(reply, error)
+        }
         let ext = request.fileURL.pathExtension.lowercased()
         let renderKey = renderCacheExtraKey(for: request)
 
