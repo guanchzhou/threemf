@@ -14,24 +14,46 @@ struct ThreeMFQuickLookApp: App {
 }
 
 private struct PlateSelection: Sendable {
-    let mesh: MeshData
+    enum Source: Sendable {
+        case project(MeshData)
+        case sliced(URL)
+    }
+
+    let source: Source
     let fileName: String
     let indices: [Int]
     var index: Int
 
     func label(for index: Int) -> String {
+        guard case let .project(mesh) = source else {
+            return String(format: String(localized: "Plate %d"), index)
+        }
         let number = String(format: String(localized: "Plate %d / %d"), index + 1, mesh.plates.count)
         let name = UntrustedTextSanitizer.singleLine(mesh.plates[index].name, maxScalars: 120)
         return name.isEmpty ? number : "\(number) · \(name)"
     }
 
-    func buildPreview() throws -> HostPreview {
+    func buildPreview(archive: ThreeMFArchive? = nil) throws -> HostPreview {
         let title = indices.count == 1 ? "\(fileName) · \(label(for: index))" : fileName
-        return try HostPreview.render(
-            mesh.submesh(plateIndex: index),
-            title: title,
-            selection: indices.count > 1 ? self : nil
-        )
+        let selection = indices.count > 1 ? self : nil
+        switch source {
+        case let .project(mesh):
+            return try HostPreview.render(mesh.submesh(plateIndex: index), title: title, selection: selection)
+        case let .sliced(url):
+            let accessed = archive == nil && url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let cancellation = ParseCancellation(timeout: 15)
+            let sourceArchive = try archive ?? ThreeMFArchive(url: url, cancellation: cancellation)
+            let toolpath = try sourceArchive.parsePlateToolpath(
+                index, limits: .quickLook, cancellation: cancellation,
+                outputSegmentBudget: ResourceLimits.quickLook.previewGCodeSegments, computesStatistics: true
+            )
+            return HostPreview(
+                scene: ToolpathSceneBuilder.buildScene(from: toolpath),
+                summary: "\(title) · \(toolpath.layerCount.formatted()) layers",
+                selection: selection
+            )
+        }
     }
 }
 
@@ -115,17 +137,26 @@ private final class HostPreviewModel: ObservableObject {
         let summary: String
         switch ext {
         case "3mf":
+            let fileName = UntrustedTextSanitizer.singleLine(url.lastPathComponent, maxScalars: 120)
+            let archive = try ThreeMFArchive(url: url)
+            if let first = archive.gcodePlateNumbers.first {
+                let selection = PlateSelection(
+                    source: .sliced(url), fileName: fileName, indices: archive.gcodePlateNumbers, index: first
+                )
+                if let preview = try? selection.buildPreview(archive: archive) { return preview }
+            }
             let fullMesh = try ThreeMFMeshParser.parseMesh(
-                from: url,
+                from: archive,
                 limits: .quickLook,
                 computesNormals: false
             )
-            let fileName = UntrustedTextSanitizer.singleLine(url.lastPathComponent, maxScalars: 120)
             let indices = fullMesh.previewPlateIndices
             guard let first = indices.first else {
                 return try HostPreview.render(fullMesh, title: fileName)
             }
-            return try PlateSelection(mesh: fullMesh, fileName: fileName, indices: indices, index: first).buildPreview()
+            return try PlateSelection(
+                source: .project(fullMesh), fileName: fileName, indices: indices, index: first
+            ).buildPreview()
         case "stl":
             let mesh = try STLParser.parseMesh(from: url, limits: .quickLook)
             scene = SceneBuilder.buildScene(from: mesh)
@@ -165,7 +196,7 @@ private struct HostStatusView: View {
     @StateObject private var model = HostPreviewModel()
 
     private var versionString: String {
-        let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.8.0"
+        let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.9.0"
         return "v\(shortVersion) · Build \(BuildInfo.gitHash)"
     }
 

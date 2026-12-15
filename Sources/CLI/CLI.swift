@@ -53,12 +53,13 @@ enum CLIError: Error, LocalizedError {
 }
 
 enum CLI {
-    static let version = "1.8.0"
+    static let version = "1.9.0"
 
     enum ParsedCommand: Equatable {
         case help
         case version
         case info(URL)
+        case plateInfo(URL, Int)
         case validate(URL)
         case thumbnail(input: URL, output: URL, size: Int, useCache: Bool, plate: Int?)
         case batch(action: String, files: [URL])
@@ -70,6 +71,7 @@ enum CLI {
 
         Usage:
           threemf-cli info <file>
+          threemf-cli info --bambu [--plate N] <file.3mf>
           threemf-cli validate <file>
           threemf-cli thumbnail <input> <output.png> [--size N] [--cache] [--plate N]
           threemf-cli batch info <files...>
@@ -87,7 +89,8 @@ enum CLI {
 
         Flags:
           --size N    For 'thumbnail': output edge length in pixels (1…4096, default 512).
-          --plate N   For 'thumbnail': render only plate N (1-based) of a multi-plate 3MF.
+          --bambu     For 'info': print Bambu plate metadata instead of mesh JSON.
+          --plate N   For 'thumbnail' or 'info --bambu': select a 1-based plate.
           --cache     For 'thumbnail': read/write the shared ThumbnailCache so
                       repeated invocations reuse a previously rendered PNG.
           --version   Print version and exit.
@@ -119,13 +122,25 @@ enum CLI {
         case "info", "validate":
             var positionals: [String] = []
             var endOfOptions = false
-            for token in args.dropFirst() {
+            var bambu = false
+            var plate: Int?
+            var tokens = args.dropFirst().makeIterator()
+            while let token = tokens.next() {
                 if !endOfOptions, token == "--" {
                     endOfOptions = true
                     continue
                 }
                 if !endOfOptions, token == "-h" || token == "--help" {
                     return .help
+                }
+                if !endOfOptions, subcommand == "info", token == "--bambu", !bambu {
+                    bambu = true
+                    continue
+                }
+                if !endOfOptions, subcommand == "info", token == "--plate", plate == nil {
+                    guard let value = tokens.next() else { throw CLIError.invalidPlate("missing") }
+                    plate = try parsePlateValue(value)
+                    continue
                 }
                 if !endOfOptions, token.hasPrefix("-") {
                     throw CLIError.invalidArguments("Unknown option for '\(subcommand)': \(token)")
@@ -138,6 +153,13 @@ enum CLI {
                 )
             }
             let url = URL(fileURLWithPath: positionals[0])
+            if bambu {
+                guard url.pathExtension.lowercased() == "3mf" else {
+                    throw CLIError.invalidArguments("--bambu requires a 3MF file")
+                }
+                return .plateInfo(url, plate ?? 1)
+            }
+            if plate != nil { throw CLIError.invalidArguments("info --plate requires --bambu") }
             return subcommand == "info" ? .info(url) : .validate(url)
 
         case "thumbnail":
@@ -409,10 +431,22 @@ enum CLI {
 
     // MARK: - Commands
 
+    static func plateInfo(file: URL, number: Int) throws {
+        try ensureExists(file)
+        guard let info = ThreeMFExtractor.extractPlateInfo(plateIndex: number, from: file) else {
+            throw CLIError.invalidPlate("\(number) (no Bambu metadata available)")
+        }
+        try printJSON(info)
+    }
+
     static func info(file: URL) throws {
         try ensureExists(file)
         let format = try resolveFormat(file)
         let payload = try buildInfoPayload(file: file, format: format)
+        try printJSON(payload)
+    }
+
+    private static func printJSON(_ payload: some Encodable) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(payload)

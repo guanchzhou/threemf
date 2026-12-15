@@ -4,9 +4,14 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-15
+
+### Added
+- **Plate picker in standalone app (#38, #40)**: opening a multi-plate `.3mf` in the standalone `threemf` window now shows an interactive plate picker to switch between plates, matching Quick Look preview behavior.
+
 ### Fixed
 - **CLI batch commands**: `batch info` and `batch validate` now await their work without blocking the main thread. Output stays in input order and uses the existing exit codes.
-- **Ragged shading on hard-edged models**: 3D previews and rendered thumbnails gave every welded vertex one averaged normal, so on CAD-style parts the lighting from a wall bled across the sliver triangles of the adjacent flat face and edges looked torn. `SceneBuilder` now renders a crease-split copy of the mesh (`MeshData.splittingCreases`, 40° threshold) so faces meeting at a sharp edge keep separate normals while curved surfaces stay smooth. Meshes above 500,000 triangles keep the previous smooth normals.
+- **Ragged shading on hard-edged models (#39)**: 3D previews and rendered thumbnails gave every welded vertex one averaged normal, so on CAD-style parts the lighting from a wall bled across the sliver triangles of the adjacent flat face and edges looked torn. `SceneBuilder` now renders a crease-split copy of the mesh (`MeshData.splittingCreases`, 40° threshold, edge-connected smoothing groups, cooperative cancellation) so faces meeting at a sharp edge keep separate normals while curved surfaces stay smooth. Meshes above 500,000 triangles keep the previous smooth normals.
 
 ## [1.8.0] - 2026-12-08
 

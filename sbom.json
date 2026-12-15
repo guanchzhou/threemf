@@ -8,7 +8,7 @@
     "component": {
       "type": "application",
       "name": "threemf",
-      "version": "1.8.0",
+      "version": "1.9.0",
       "description": "Quick Look plugin, Spotlight Importer, Finder Sync extension, and CLI for previewing .3mf, .stl, and .gcode files on macOS",
       "licenses": [
         {
