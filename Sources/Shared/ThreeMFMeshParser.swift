@@ -205,6 +205,15 @@ public enum ThreeMFMeshParser {
     ) throws -> ThreeMFMetadata? {
         try cancellation?.check()
         let archive = try ThreeMFArchive(url: fileURL, cancellation: cancellation)
+        return try parseMetadata(from: archive, limits: limits, cancellation: cancellation)
+    }
+
+    static func parseMetadata(
+        from archive: ThreeMFArchive,
+        limits: ResourceLimits,
+        cancellation: ParseCancellation?
+    ) throws -> ThreeMFMetadata? {
+        try cancellation?.check()
         for path in rootModelCandidates(archive, cancellation: cancellation) {
             try cancellation?.check()
             guard let entry = archive.entry(path) else { continue }

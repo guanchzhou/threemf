@@ -72,6 +72,8 @@ private struct PreviewContentState {
     var currentPlateIndex: Int = 0
     var plateInfoByNumber: [Int: BambuPlateInfo] = [:]
     var plateInfoRequested: Set<Int> = []
+    var listingRequested = false
+    var listing: MakerWorldListing?
     var hudStats: HUDStats?
     var defaultCameraPosition: SCNVector3?
     var singleLayerOnly = false
@@ -1330,6 +1332,32 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         }
     }
 
+    private func showMakerWorldListing(in hud: HUDOverlay) {
+        guard let session = archiveSession else { return }
+        if let mesh = state.loadedMesh {
+            hud.listing = mesh.metadata.flatMap(MakerWorldListing.init)
+            return
+        }
+
+        // Thumbnail and sliced previews share one root model across all plates.
+        hud.listing = state.listing
+        guard !state.listingRequested else { return }
+        state.listingRequested = true
+        let cancellation = previewCancellation
+        session.async { [weak self] archive in
+            guard let archive else { return }
+            let metadata = try? ThreeMFMeshParser.parseMetadata(
+                from: archive, limits: .quickLook, cancellation: cancellation
+            )
+            let listing = metadata.flatMap(MakerWorldListing.init)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.archiveSession === session, self.state.loadedMesh == nil else { return }
+                self.state.listing = listing
+                self.hudView?.listing = listing
+            }
+        }
+    }
+
     private func applyHUDVisibility(animated: Bool) {
         guard let hud = hudView else { return }
         hudAnimationGeneration += 1
@@ -1342,6 +1370,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             hud.isHidden = false
             hud.flushPendingStats()
             requestPlateInfoIfNeeded()
+            showMakerWorldListing(in: hud)
         }
 
         let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

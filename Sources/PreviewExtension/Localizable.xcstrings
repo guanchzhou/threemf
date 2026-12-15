@@ -164,6 +164,12 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Next plate" } }
       }
     },
+    "Open on MakerWorld" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Open on MakerWorld" } }
+      }
+    },
     "Orthographic / perspective camera" : {
       "extractionState" : "manual",
       "localizations" : {

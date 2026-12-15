@@ -4,6 +4,9 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 
 ## [Unreleased]
 
+### Added
+- **Open on MakerWorld**: Quick Look’s Info panel links to the model page when `.3mf` metadata provides a MakerWorld listing URL or a public design number with MakerWorld as the origin. Mesh, plate and sliced previews resolve the link locally.
+
 ## [1.10.0] - 2026-12-15
 
 ### Added
