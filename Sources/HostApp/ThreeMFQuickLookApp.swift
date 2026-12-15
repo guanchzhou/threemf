@@ -143,7 +143,7 @@ private final class HostPreviewModel: ObservableObject {
                 let selection = PlateSelection(
                     source: .sliced(url), fileName: fileName, indices: archive.gcodePlateNumbers, index: first
                 )
-                if let preview = try? selection.buildPreview(archive: archive) { return preview }
+                return try selection.buildPreview(archive: archive)
             }
             let fullMesh = try ThreeMFMeshParser.parseMesh(
                 from: archive,

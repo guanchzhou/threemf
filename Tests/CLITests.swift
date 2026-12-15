@@ -178,6 +178,42 @@ final class CLITests: XCTestCase {
         )
     }
 
+    func testSlicedThumbnailUsesRealPlateID() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gcode.3mf")
+        let output = url.appendingPathExtension("png")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: output)
+        }
+        let archive = try Archive(url: url, accessMode: .create, pathEncoding: nil)
+        let data = Data("G1 X10 Y10 E1\nG1 X5 Y20 E2\n".utf8)
+        try archive.addEntry(with: "Metadata/plate_7.gcode", type: .file, uncompressedSize: Int64(data.count)) {
+            offset, count in data.subdata(in: Int(offset) ..< Int(offset) + count)
+        }
+        try CLI.thumbnail(input: url, output: output, size: 64, plate: 7)
+        XCTAssertNoThrow(try SafePNGValidator.validatePNGData(Data(contentsOf: output)))
+        XCTAssertThrowsError(try CLI.thumbnail(input: url, output: output, size: 64, plate: 1)) {
+            XCTAssertEqual(($0 as? CLIError)?.isUsageError, true)
+        }
+    }
+
+    func testPlateInfoIsOptInAndUsesOneBasedNumbers() throws {
+        let url = URL(fileURLWithPath: "/private/tmp/model.gcode.3mf")
+        XCTAssertEqual(try CLI.parseCommand(arguments: ["cli", "info", url.path]), .info(url))
+        XCTAssertEqual(
+            try CLI.parseCommand(arguments: ["cli", "info", url.path, "--bambu"]),
+            .plateInfo(url, 1)
+        )
+        XCTAssertEqual(
+            try CLI.parseCommand(arguments: ["cli", "info", "--plate", "7", "--bambu", url.path]),
+            .plateInfo(url, 7)
+        )
+        for flags in [["--plate", "7"], ["--bambu", "--plate", "0"], ["--bambu", "--bambu"]] {
+            XCTAssertThrowsError(try CLI.parseCommand(arguments: ["cli", "info", url.path] + flags))
+        }
+        XCTAssertThrowsError(try CLI.parseCommand(arguments: ["cli", "validate", "--bambu", url.path]))
+    }
+
     func testParseCommand_unknownFlagThrowsUsageError() {
         XCTAssertThrowsError(try CLI.parseCommand(arguments: [
             "threemf-cli", "thumbnail", "in.3mf", "out.png", "--bogus",

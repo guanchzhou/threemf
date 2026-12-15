@@ -53,13 +53,27 @@ enum SpotlightMetadataExtractor {
                     computesNormals: false
                 )
             case "3mf":
-                mesh = try ThreeMFMeshParser.parseMesh(
-                    from: fileURL,
-                    limits: .spotlight,
-                    cancellation: cancellation,
-                    computesNormals: false,
-                    decodesColors: false
+                let archive = try ThreeMFArchive(url: fileURL, cancellation: cancellation)
+                let plate = archive.gcodePlateNumbers.first
+                do {
+                    mesh = try ThreeMFMeshParser.parseMesh(
+                        from: archive, limits: .spotlight, cancellation: cancellation,
+                        computesNormals: false, decodesColors: false
+                    )
+                } catch {
+                    guard let plate, !cancellation.isCancelled else { return false }
+                    let info = ThreeMFExtractor.extractPlateInfo(
+                        plateIndex: plate, from: archive, cancellation: cancellation
+                    )
+                    guard let suffix = bambuDescriptionSuffix(info) else { return false }
+                    attributes[kMDItemDescription as String] = "Sliced 3MF, plate \(plate)" + suffix
+                    return true
+                }
+                let plateInfo = ThreeMFExtractor.extractPlateInfo(
+                    plateIndex: plate ?? mesh.plates.first?.id ?? 1, from: archive, cancellation: cancellation
                 )
+                populateMesh(attributes: attributes, mesh: mesh, bambuPlate: plateInfo)
+                return true
             default:
                 return false
             }
@@ -146,7 +160,11 @@ enum SpotlightMetadataExtractor {
         }
     }
 
-    private static func populateMesh(attributes: NSMutableDictionary, mesh: MeshData) {
+    private static func populateMesh(
+        attributes: NSMutableDictionary,
+        mesh: MeshData,
+        bambuPlate: BambuPlateInfo? = nil
+    ) {
         let triangleCount = mesh.indices.count / 3
         let vertexCount = mesh.vertices.count
         let dims = mesh.boundingBox.dimensions
@@ -154,10 +172,14 @@ enum SpotlightMetadataExtractor {
         let wy = dims.y.isFinite ? Double(dims.y) : 0
         let wz = dims.z.isFinite ? Double(dims.z) : 0
 
-        attributes[kMDItemDescription as String] = String(
+        var description = String(
             format: "%d triangles, %d vertices, %.1f × %.1f × %.1f mm",
             triangleCount, vertexCount, wx, wy, wz
         )
+        if let suffix = bambuDescriptionSuffix(bambuPlate) {
+            description += suffix
+        }
+        attributes[kMDItemDescription as String] = description
         attributes["com_andreymaltsev_threemf_triangleCount"] = NSNumber(value: triangleCount)
         attributes["com_andreymaltsev_threemf_vertexCount"] = NSNumber(value: vertexCount)
         attributes["com_andreymaltsev_threemf_widthMM"] = NSNumber(value: wx)
@@ -179,5 +201,28 @@ enum SpotlightMetadataExtractor {
                 attributes[kMDItemTitle as String] = UntrustedTextSanitizer.singleLine(title, maxScalars: 512)
             }
         }
+        if attributes[kMDItemTitle as String] == nil,
+           let plateTitle = bambuPlate?.title
+        {
+            attributes[kMDItemTitle as String] = UntrustedTextSanitizer.singleLine(plateTitle, maxScalars: 512)
+        }
+    }
+
+    private static func bambuDescriptionSuffix(_ plate: BambuPlateInfo?) -> String? {
+        guard let plate else { return nil }
+        var parts: [String] = []
+        if let machine = plate.machineId {
+            parts.append(UntrustedTextSanitizer.singleLine(machine, maxScalars: 128))
+        }
+        if let g = plate.totalFilamentGrams, g.isFinite {
+            parts.append(String(format: "%.1f g", g))
+        }
+        if let seconds = plate.predictionSeconds, seconds > 0 {
+            let h = seconds / 3600
+            let m = (seconds % 3600) / 60
+            parts.append(h > 0 ? "\(h)h \(m)m" : "\(m)m")
+        }
+        guard !parts.isEmpty else { return nil }
+        return ", " + parts.joined(separator: ", ")
     }
 }

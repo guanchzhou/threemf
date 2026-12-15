@@ -68,6 +68,8 @@ swift build -c release
 
 ```
 threemf-cli info <file>                                                # prints JSON: format, counts, bounding box, materials
+threemf-cli info --bambu [--plate N] <file.3mf>                         # optional sidecar JSON, defaults to plate 1
+threemf-cli thumbnail <file.gcode.3mf> <out.png> --plate 7              # sliced plate ID, not position in the archive
 threemf-cli validate <file>                                            # parses file and prints PASS/FAIL
 threemf-cli thumbnail <input> <output.png> [--size N] [--plate N] [--cache] # renders 3D/toolpath thumbnail (default 512×512)
 threemf-cli batch info <files...>                                      # parallel JSONL info across files

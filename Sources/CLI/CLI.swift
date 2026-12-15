@@ -536,6 +536,18 @@ enum CLI {
             )
             scene = ToolpathSceneBuilder.buildTopDownScene(from: toolpath)
         case .threemf, .stl:
+            if format == .threemf, input.lastPathComponent.lowercased().hasSuffix(".gcode.3mf") {
+                do {
+                    if let path = try ThreeMFExtractor.slicedToolpath(
+                        from: input, plate: plate, outputSegmentBudget: GCodeParser.thumbnailSegmentBudget
+                    ) {
+                        scene = ToolpathSceneBuilder.buildTopDownScene(from: path)
+                        break
+                    }
+                } catch let ThreeMFArchiveError.gcodePlateNotFound(number) {
+                    throw CLIError.invalidPlate("\(number) (no sliced toolpath for this plate)")
+                }
+            }
             var mesh = try loadMesh(
                 from: input,
                 format: format,

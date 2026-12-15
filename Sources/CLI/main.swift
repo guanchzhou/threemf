@@ -16,6 +16,8 @@ do {
         exit(0)
     case let .info(file):
         try CLI.info(file: file)
+    case let .plateInfo(file, number):
+        try CLI.plateInfo(file: file, number: number)
     case let .validate(file):
         try CLI.validate(file: file)
     case let .thumbnail(input, output, size, useCache, plate):

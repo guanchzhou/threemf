@@ -304,15 +304,23 @@ public enum ThreeMFExtractor {
         return safe
     }
 
-    /// Extracts and parses Bambu/Orca per-plate JSON metadata (`Metadata/plate_<N>.json`).
-    /// Returns nil if the archive lacks the JSON for that plate or it can't be parsed.
-    /// Bounded by `maxThumbnailSize` (the JSON is small in practice — a few KB).
+    /// Merges the selected plate's JSON with bounded Bambu slice and project sidecars.
     public static func extractPlateInfo(plateIndex: Int, from fileURL: URL) -> BambuPlateInfo? {
         guard let archive = try? ThreeMFArchive(url: fileURL) else { return nil }
         return extractPlateInfo(plateIndex: plateIndex, from: archive)
     }
 
-    static func extractPlateInfo(plateIndex: Int, from archive: ThreeMFArchive) -> BambuPlateInfo? {
+    static func extractPlateInfo(
+        plateIndex: Int, from archive: ThreeMFArchive, cancellation: ParseCancellation? = nil
+    ) -> BambuPlateInfo? {
+        guard (1 ... 1024).contains(plateIndex), cancellation?.isCancelled != true else { return nil }
+        let fallback = extractPlateJSON(plateIndex: plateIndex, from: archive)
+        return BambuPlateInfo.load(
+            plateIndex: plateIndex, from: archive, fallback: fallback, cancellation: cancellation
+        )
+    }
+
+    private static func extractPlateJSON(plateIndex: Int, from archive: ThreeMFArchive) -> BambuPlateInfo? {
         let candidatePaths = [
             "Metadata/plate_\(plateIndex).json",
             "Metadata/plate_\(plateIndex)/plate_\(plateIndex).json",
