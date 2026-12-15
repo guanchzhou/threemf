@@ -297,7 +297,11 @@ public struct BambuPlateInfo: Sendable, Hashable, Encodable {
             projectSettings: projectData,
             filamentSequence: sequenceData,
             fallback: fallback,
-            cancellation: cancellation
+            cancellation: cancellation,
+            hasPlateEntry: {
+                archive.gcodePlateNumbers.contains(plateIndex)
+                    || ThreeMFExtractor.listPlates(from: archive).contains { $0.index == plateIndex }
+            }
         )
     }
 
@@ -309,7 +313,8 @@ public struct BambuPlateInfo: Sendable, Hashable, Encodable {
         projectSettings: Data?,
         filamentSequence: Data?,
         fallback: BambuPlateInfo?,
-        cancellation: ParseCancellation?
+        cancellation: ParseCancellation?,
+        hasPlateEntry: () -> Bool = { false }
     ) -> BambuPlateInfo? {
         guard plateIndex >= 1, plateIndex <= 1024 else { return fallback?.isEmpty == false ? fallback : nil }
         guard cancellation?.isCancelled != true else { return nil }
@@ -317,8 +322,11 @@ public struct BambuPlateInfo: Sendable, Hashable, Encodable {
         let model = modelSettings
             .flatMap { BambuSliceInfo.parse($0, plateIndex: plateIndex, cancellation: cancellation) }
         guard cancellation?.isCancelled != true else { return nil }
-        let project = projectSettings.flatMap { BambuProjectSettings.parse($0) }
         let sequence = filamentSequence.flatMap { BambuFilamentSequence.parse($0, plateIndex: plateIndex) }
+        // Project-wide settings can enrich a plate but cannot establish its existence.
+        guard fallback != nil || slice != nil || model != nil || sequence != nil
+            || (projectSettings != nil && hasPlateEntry()) else { return nil }
+        let project = projectSettings.flatMap { BambuProjectSettings.parse($0) }
         guard cancellation?.isCancelled != true else { return nil }
 
         let machineId = fallback?.machineId ?? slice?.printerModelId ?? project?.printerModel

@@ -50,6 +50,26 @@
             XCTAssertEqual(try run(["info", "--bambu", url.path], status: 1), [])
         }
 
+        func testBambuInfoRejectsMissingPlateDespiteProjectSettings() throws {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gcode.3mf")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let archive = try Archive(url: url, accessMode: .create, pathEncoding: nil)
+            for (name, text) in [
+                ("project_settings.config", #"{"printer_model":"Bambu Lab A1"}"#),
+                ("plate_1.gcode", "G1 X1 E1\n"),
+                ("plate_7.gcode", "G1 X7 E1\n"),
+            ] {
+                let data = Data(text.utf8)
+                try archive.addEntry(with: "Metadata/\(name)", type: .file, uncompressedSize: Int64(data.count)) {
+                    position, count in data.subdata(in: Int(position) ..< Int(position) + count)
+                }
+            }
+            let valid = try run(["info", "--bambu", "--plate", "7", url.path], status: 0)
+            let json = try JSONSerialization.jsonObject(with: Data(valid.joined().utf8)) as? [String: Any]
+            XCTAssertEqual(json?["printer_model"] as? String, "Bambu Lab A1")
+            XCTAssertEqual(try run(["info", "--bambu", "--plate", "2", url.path], status: 1), [])
+        }
+
         private func batch(_ arguments: [String], status: Int32) throws -> [String] {
             try run(["batch"] + arguments, status: status)
         }

@@ -46,6 +46,25 @@ final class SlicedPlateTests: XCTestCase {
         XCTAssertEqual(ThreeMFExtractor.extractPlateInfo(plateIndex: 5, from: url)?.predictionSeconds, 123)
     }
 
+    func testProjectSettingsOnlyEnrichKnownPlates() throws {
+        let url = try fixture([
+            ("Metadata/project_settings.config", #"{"printer_model":"Bambu Lab A1"}"#),
+            (
+                "Metadata/model_settings.config",
+                #"<config><plate><metadata key="plater_id" value="7"/></plate></config>"#
+            ),
+            ("Metadata/plate_5.json", #"{"title":"Base"}"#),
+            ("Metadata/filament_sequence.json", #"{"plate_3":{"sequence":[1]}}"#),
+        ])
+        for number in [3, 5, 7] {
+            XCTAssertEqual(
+                ThreeMFExtractor.extractPlateInfo(plateIndex: number, from: url)?.printerModel,
+                "Bambu Lab A1"
+            )
+        }
+        XCTAssertNil(ThreeMFExtractor.extractPlateInfo(plateIndex: 1, from: url))
+    }
+
     func testPlateLimitsApplyOnlyToSelectedEntry() throws {
         let url = try fixture([
             ("Metadata/plate_1.gcode", "G1 X5 E1\n"),
