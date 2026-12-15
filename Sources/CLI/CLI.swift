@@ -11,6 +11,7 @@ enum CLIError: Error, LocalizedError {
     case fileNotFound(String)
     case invalidSize(String)
     case invalidPlate(String)
+    case missingPlateMetadata(Int)
     case invalidBatchAction(String)
     case invalidArguments(String)
     case batchValidationFailed
@@ -21,7 +22,7 @@ enum CLIError: Error, LocalizedError {
         switch self {
         case .invalidSize, .invalidPlate, .invalidBatchAction, .invalidArguments:
             true
-        case .unsupportedFormat, .fileNotFound, .batchValidationFailed,
+        case .unsupportedFormat, .fileNotFound, .batchValidationFailed, .missingPlateMetadata,
              .thumbnailEncodingFailed, .rendererCreationFailed:
             false
         }
@@ -38,6 +39,8 @@ enum CLIError: Error, LocalizedError {
             return "Invalid --size value: \(UntrustedTextSanitizer.terminalSafe(detail))"
         case let .invalidPlate(detail):
             return "Invalid --plate value: \(UntrustedTextSanitizer.terminalSafe(detail))"
+        case let .missingPlateMetadata(number):
+            return "No Bambu metadata available for plate \(number)"
         case let .invalidBatchAction(action):
             return "Unknown batch action: \(UntrustedTextSanitizer.terminalSafe(action)) (expected 'info' or 'validate')"
         case let .invalidArguments(detail):
@@ -341,16 +344,36 @@ enum CLI {
         return line
     }
 
+    private enum FileContents {
+        case mesh(MeshData)
+        case toolpath(ToolpathData)
+    }
+
+    /// Keep the original mesh report for projects that also contain sliced data.
+    private static func inspect(_ file: URL, format: FileFormat, detailed: Bool) throws -> FileContents {
+        if format == .gcode {
+            return try .toolpath(GCodeParser.parse(from: file, outputSegmentBudget: 0, computesStatistics: detailed))
+        }
+        do {
+            return try .mesh(loadMesh(from: file, format: format, computesNormals: false, decodesColors: detailed))
+        } catch let error as ThreeMFMeshParserError {
+            switch error {
+            case .modelNotFound, .noMeshData:
+                guard let path = try ThreeMFExtractor.slicedToolpath(
+                    from: file, plate: nil, outputSegmentBudget: 0, computesStatistics: detailed
+                ) else { throw error }
+                return .toolpath(path)
+            default:
+                throw error
+            }
+        }
+    }
+
     private static func validateLine(for file: URL) async -> (line: String, failed: Bool) {
         do {
             try ensureExists(file)
             let format = try resolveFormat(file)
-            switch format {
-            case .gcode:
-                _ = try GCodeParser.parse(from: file, outputSegmentBudget: 0, computesStatistics: false)
-            case .threemf, .stl:
-                _ = try loadMesh(from: file, format: format, computesNormals: false, decodesColors: false)
-            }
+            _ = try inspect(file, format: format, detailed: false)
             let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
             return ("PASS \(name)", false)
         } catch {
@@ -365,19 +388,16 @@ enum CLI {
         let format = try resolveFormat(file)
         do {
             let payload: String
-            switch format {
-            case .gcode:
-                let toolpath = try GCodeParser.parse(from: file, outputSegmentBudget: 0, computesStatistics: false)
-                let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
+            let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
+            switch try inspect(file, format: format, detailed: false) {
+            case let .toolpath(toolpath):
                 payload = """
                 PASS \(name)
                   format: \(format.rawValue)
                   layers: \(toolpath.layerCount)
                   segments: \(toolpath.totalSegmentCount)
                 """
-            case .threemf, .stl:
-                let mesh = try loadMesh(from: file, format: format, computesNormals: false, decodesColors: false)
-                let name = UntrustedTextSanitizer.terminalSafe(file.lastPathComponent)
+            case let .mesh(mesh):
                 payload = """
                 PASS \(name)
                   format: \(format.rawValue)
@@ -434,7 +454,7 @@ enum CLI {
     static func plateInfo(file: URL, number: Int) throws {
         try ensureExists(file)
         guard let info = ThreeMFExtractor.extractPlateInfo(plateIndex: number, from: file) else {
-            throw CLIError.invalidPlate("\(number) (no Bambu metadata available)")
+            throw CLIError.missingPlateMetadata(number)
         }
         try printJSON(info)
     }
@@ -455,9 +475,8 @@ enum CLI {
     }
 
     fileprivate static func buildInfoPayload(file: URL, format: FileFormat) throws -> InfoPayload {
-        switch format {
-        case .gcode:
-            let toolpath = try GCodeParser.parse(from: file, outputSegmentBudget: 0, computesStatistics: true)
+        switch try inspect(file, format: format, detailed: true) {
+        case let .toolpath(toolpath):
             let bbox = toolpath.boundingBox
             return InfoPayload(
                 format: format.rawValue,
@@ -475,8 +494,7 @@ enum CLI {
                 materials: nil,
                 metadata: nil
             )
-        case .threemf, .stl:
-            let mesh = try loadMesh(from: file, format: format, computesNormals: false)
+        case let .mesh(mesh):
             let bbox = mesh.boundingBox
             return InfoPayload(
                 format: format.rawValue,

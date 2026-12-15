@@ -1,6 +1,7 @@
 #if SWIFT_PACKAGE
     import Foundation
     import XCTest
+    import ZIPFoundation
 
     /// The Xcode unit-test bundle compiles CLI.swift without the executable entry point.
     final class CLIBatchProcessTests: XCTestCase {
@@ -30,11 +31,34 @@
             XCTAssertEqual(try batch(["validate"], status: 2), [])
         }
 
+        func testMeshlessSlicedArchiveUsesToolpathSchema() throws {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gcode.3mf")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let archive = try Archive(url: url, accessMode: .create, pathEncoding: nil)
+            let data = Data("G1 X1 E1\nG1 X2 E2\n".utf8)
+            try archive.addEntry(with: "Metadata/plate_7.gcode", type: .file, uncompressedSize: Int64(data.count)) {
+                position, count in data.subdata(in: Int(position) ..< Int(position) + count)
+            }
+            let info = try batch(["info", url.path], status: 0)
+            let json = try JSONSerialization.jsonObject(with: Data(XCTUnwrap(info.first).utf8)) as? [String: Any]
+            XCTAssertEqual(json?["format"] as? String, "3mf")
+            XCTAssertEqual(json?["segmentCount"] as? Int, 2)
+            XCTAssertNil(json?["triangleCount"])
+            XCTAssertEqual(try batch(["validate", url.path], status: 0), ["PASS \(url.lastPathComponent)"])
+            let lines = try run(["validate", url.path], status: 0)
+            XCTAssertTrue(lines.contains("  segments: 2"))
+            XCTAssertEqual(try run(["info", "--bambu", url.path], status: 1), [])
+        }
+
         private func batch(_ arguments: [String], status: Int32) throws -> [String] {
+            try run(["batch"] + arguments, status: status)
+        }
+
+        private func run(_ arguments: [String], status: Int32) throws -> [String] {
             let process = Process()
             process.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
                 .appendingPathComponent("threemf-cli")
-            process.arguments = ["batch"] + arguments
+            process.arguments = arguments
             let output = Pipe()
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
@@ -43,7 +67,7 @@
             try process.run()
             guard finished.wait(timeout: .now() + 5) == .success else {
                 process.terminate()
-                XCTFail("Batch command did not finish within 5 seconds: \(arguments)")
+                XCTFail("CLI command did not finish within 5 seconds: \(arguments)")
                 return []
             }
             XCTAssertEqual(process.terminationStatus, status)
