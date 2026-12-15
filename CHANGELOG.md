@@ -12,6 +12,7 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 - **Bambu plate data**: the standalone viewer reads a selected plate's embedded G-code. `threemf-cli thumbnail --plate N` supports sparse `.gcode.3mf` plate IDs. `info --bambu [--plate N]` returns print estimates, printer settings, warnings, filament slots and sequences without changing default `info` JSON. Spotlight adds print details to the existing description.
 
 ### Fixed
+- **Xcode 16.4 builds**: the standalone plate picker uses a property binding to avoid a Swift 6.1.2 compiler crash in Release builds.
 - **CLI batch commands**: `batch info` and `batch validate` now await their work without blocking the main thread. Output stays in input order and uses the existing exit codes.
 - **Hard-edged models (#39)**: 3D previews and rendered thumbnails preserve sharp edges on CAD parts while keeping curved surfaces smooth. Meshes above 500,000 triangles retain the previous shading.
 - **Meshless sliced archives**: CLI `info` and `validate`, including batch commands, fall back to the first embedded plate when the archive has no mesh. Files with meshes keep their original report. Missing `--bambu` metadata is a file error (1), not a usage error (2).

@@ -95,11 +95,14 @@ private final class HostPreviewModel: ObservableObject {
         load { try Self.buildSceneOffMain(from: url) }
     }
 
-    func selectPlate(_ index: Int) {
-        guard !isLoading, var selection = preview?.selection,
-              selection.indices.contains(index), index != selection.index else { return }
-        selection.index = index
-        load { [selection] in try selection.buildPreview() }
+    var selectedPlate: Int {
+        get { preview?.selection?.index ?? 0 }
+        set {
+            guard !isLoading, var selection = preview?.selection,
+                  selection.indices.contains(newValue), newValue != selection.index else { return }
+            selection.index = newValue
+            load { [selection] in try selection.buildPreview() }
+        }
     }
 
     private func load(_ build: @escaping @Sendable () throws -> HostPreview) {
@@ -235,7 +238,7 @@ private struct HostStatusView: View {
                                 Text(error).font(.caption).foregroundStyle(.red)
                             }
                             HStack {
-                                Picker("Plate", selection: Binding(get: { selection.index }, set: model.selectPlate)) {
+                                Picker("Plate", selection: $model.selectedPlate) {
                                     ForEach(selection.indices, id: \.self) { index in
                                         Text(selection.label(for: index)).tag(index)
                                     }
