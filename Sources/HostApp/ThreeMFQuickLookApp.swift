@@ -13,14 +13,47 @@ struct ThreeMFQuickLookApp: App {
     }
 }
 
-private struct SendableSceneBox: @unchecked Sendable {
+private struct PlateSelection: Sendable {
+    let mesh: MeshData
+    let fileName: String
+    let indices: [Int]
+    var index: Int
+
+    func label(for index: Int) -> String {
+        let number = String(format: String(localized: "Plate %d / %d"), index + 1, mesh.plates.count)
+        let name = UntrustedTextSanitizer.singleLine(mesh.plates[index].name, maxScalars: 120)
+        return name.isEmpty ? number : "\(number) · \(name)"
+    }
+
+    func buildPreview() throws -> HostPreview {
+        let title = indices.count == 1 ? "\(fileName) · \(label(for: index))" : fileName
+        return try HostPreview.render(
+            mesh.submesh(plateIndex: index),
+            title: title,
+            selection: indices.count > 1 ? self : nil
+        )
+    }
+}
+
+private struct HostPreview: @unchecked Sendable {
     let scene: SCNScene
+    let summary: String
+    var selection: PlateSelection?
+
+    static func render(_ mesh: MeshData, title: String, selection: PlateSelection? = nil) throws -> HostPreview {
+        var displayMesh = mesh
+        try displayMesh.computeNormals()
+        return HostPreview(
+            scene: SceneBuilder.buildScene(from: displayMesh),
+            summary: "\(title) · \((displayMesh.indices.count / 3).formatted()) tris",
+            selection: selection
+        )
+    }
 }
 
 @MainActor
 private final class HostPreviewModel: ObservableObject {
-    @Published var previewScene: SCNScene?
-    @Published var previewSummary: String?
+    @Published private(set) var preview: HostPreview?
     @Published var previewError: String?
     @Published var isLoading = false
 
@@ -30,13 +63,24 @@ private final class HostPreviewModel: ObservableObject {
     func closePreview() {
         loadTask?.cancel()
         loadTask = nil
-        previewScene = nil
-        previewSummary = nil
+        preview = nil
         previewError = nil
         isLoading = false
     }
 
     func loadPreview(from url: URL) {
+        closePreview()
+        load { try Self.buildSceneOffMain(from: url) }
+    }
+
+    func selectPlate(_ index: Int) {
+        guard !isLoading, var selection = preview?.selection,
+              selection.indices.contains(index), index != selection.index else { return }
+        selection.index = index
+        load { [selection] in try selection.buildPreview() }
+    }
+
+    private func load(_ build: @escaping @Sendable () throws -> HostPreview) {
         loadTask?.cancel()
         loadGeneration += 1
         let generation = loadGeneration
@@ -44,13 +88,10 @@ private final class HostPreviewModel: ObservableObject {
         previewError = nil
         loadTask = Task {
             do {
-                let built = try await Task.detached(priority: .userInitiated) {
-                    try Self.buildSceneOffMain(from: url)
-                }.value
+                let built = try await Task.detached(priority: .userInitiated, operation: build).value
                 guard !Task.isCancelled, generation == loadGeneration else { return }
                 isLoading = false
-                previewScene = built.box.scene
-                previewSummary = built.summary
+                preview = built
             } catch {
                 guard !Task.isCancelled, generation == loadGeneration else { return }
                 isLoading = false
@@ -62,9 +103,7 @@ private final class HostPreviewModel: ObservableObject {
         }
     }
 
-    private nonisolated static func buildSceneOffMain(
-        from url: URL
-    ) throws -> (box: SendableSceneBox, summary: String) {
+    private nonisolated static func buildSceneOffMain(from url: URL) throws -> HostPreview {
         let ext = url.pathExtension.lowercased()
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
@@ -81,24 +120,12 @@ private final class HostPreviewModel: ObservableObject {
                 limits: .quickLook,
                 computesNormals: false
             )
-            var displayMesh = fullMesh.plates.count > 1 ? fullMesh.submesh(plateIndex: 0) : fullMesh
-            if fullMesh.plates.count > 1, displayMesh.indices.isEmpty {
-                if let fallbackIdx = (0 ..< fullMesh.plates.count).first(where: {
-                    !fullMesh.submesh(plateIndex: $0).indices.isEmpty
-                }) {
-                    displayMesh = fullMesh.submesh(plateIndex: fallbackIdx)
-                } else {
-                    displayMesh = fullMesh
-                }
-            }
-            try displayMesh.computeNormals()
-            scene = SceneBuilder.buildScene(from: displayMesh)
             let fileName = UntrustedTextSanitizer.singleLine(url.lastPathComponent, maxScalars: 120)
-            let plateNote = fullMesh.plates.count > 1 ? " · Plate 1/\(fullMesh.plates.count)" : ""
-            summary = UntrustedTextSanitizer.singleLine(
-                "\(fileName)\(plateNote) · \((displayMesh.indices.count / 3).formatted()) tris",
-                maxScalars: 120
-            )
+            let indices = fullMesh.previewPlateIndices
+            guard let first = indices.first else {
+                return try HostPreview.render(fullMesh, title: fileName)
+            }
+            return try PlateSelection(mesh: fullMesh, fileName: fileName, indices: indices, index: first).buildPreview()
         case "stl":
             let mesh = try STLParser.parseMesh(from: url, limits: .quickLook)
             scene = SceneBuilder.buildScene(from: mesh)
@@ -122,7 +149,7 @@ private final class HostPreviewModel: ObservableObject {
         default:
             throw PreviewLoadError.unsupported
         }
-        return (SendableSceneBox(scene: scene), summary)
+        return HostPreview(scene: scene, summary: summary)
     }
 
     private enum PreviewLoadError: LocalizedError {
@@ -145,25 +172,23 @@ private struct HostStatusView: View {
     var body: some View {
         let modelRef = model
         VStack(spacing: 16) {
-            if let previewScene = model.previewScene {
+            if let preview = model.preview {
                 ZStack(alignment: .topLeading) {
                     SceneView(
-                        scene: previewScene,
-                        pointOfView: previewScene.rootNode.childNode(withName: "camera", recursively: true),
+                        scene: preview.scene,
+                        pointOfView: preview.scene.rootNode.childNode(withName: "camera", recursively: true),
                         options: [.allowsCameraControl]
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                     HStack(spacing: 8) {
-                        if let previewSummary = model.previewSummary {
-                            Text(previewSummary)
-                                .font(.system(.caption, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(.ultraThinMaterial, in: Capsule())
-                        }
+                        Text(preview.summary)
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
                         Spacer()
                         Button("Close Preview") {
                             model.closePreview()
@@ -171,6 +196,30 @@ private struct HostStatusView: View {
                         .controlSize(.small)
                     }
                     .padding(10)
+                }
+                .overlay(alignment: .bottom) {
+                    if let selection = preview.selection {
+                        VStack {
+                            if let error = model.previewError {
+                                Text(error).font(.caption).foregroundStyle(.red)
+                            }
+                            HStack {
+                                Picker("Plate", selection: Binding(get: { selection.index }, set: model.selectPlate)) {
+                                    ForEach(selection.indices, id: \.self) { index in
+                                        Text(selection.label(for: index)).tag(index)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .disabled(model.isLoading)
+                                .frame(maxWidth: 260)
+                                if model.isLoading { ProgressView().controlSize(.small) }
+                            }
+                        }
+                        .padding(8)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                        .padding(10)
+                    }
                 }
                 .frame(minWidth: 520, minHeight: 380)
             } else {

@@ -15,11 +15,14 @@ class ThumbnailProvider: QLThumbnailProvider {
     /// Finder never cancels a thumbnail request, so fallback parses stop on a deadline instead.
     private static let parseTimeout: TimeInterval = 5
 
-    /// Shared Metal device + bounded concurrency across fallback 3D SceneKit renders so a
-    /// Finder folder of uncached STL/G-code files cannot exhaust XPC Jetsam limits.
-    /// `MTLDevice` is thread-safe by Apple contract; `nonisolated(unsafe)` bridges SDKs prior
-    /// to macOS 26 where the `MTLDevice` protocol lacked an explicit `Sendable` conformance.
-    private nonisolated(unsafe) static let sharedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+    // Shared Metal device + bounded concurrency across fallback 3D SceneKit renders so a
+    // Finder folder of uncached STL/G-code files cannot exhaust XPC Jetsam limits.
+    #if compiler(>=6.2)
+        private static let sharedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+    #else
+        /// SDKs before macOS 26 lack the Sendable annotation on MTLDevice.
+        private nonisolated(unsafe) static let sharedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+    #endif
     private static let sceneRenderSemaphore = DispatchSemaphore(value: 2)
 
     override func provideThumbnail(
