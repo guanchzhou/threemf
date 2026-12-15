@@ -10,6 +10,26 @@ import Testing
 /// going forward. Migration of existing suites is a follow-up.
 @Suite("MeshData (swift-testing pilot)")
 struct MeshDataPilotTests {
+    @Test("Preview skips empty plates and keeps display order, not IDs or triangle order")
+    func previewPlateIndices() {
+        var mesh = MeshData(
+            vertices: [.zero, simd_float3(1, 0, 0), simd_float3(0, 1, 0)],
+            indices: [0, 1, 2, 0, 1, 2, 0, 1, 2],
+            trianglePlates: [2, 1, 2],
+            plates: [4, 7, 9].map { PlateInfo(id: $0, name: "") }
+        )
+        #expect(mesh.previewPlateIndices == [1, 2])
+        #expect(mesh.previewPlateIndices.map { mesh.submesh(plateIndex: $0).indices.count } == [3, 6])
+
+        mesh.trianglePlates = [-1, -1, -1]
+        #expect(mesh.previewPlateIndices.isEmpty)
+        mesh.trianglePlates = []
+        #expect(mesh.previewPlateIndices.isEmpty)
+        mesh.plates = [PlateInfo(id: 1, name: "")]
+        mesh.trianglePlates = [0, 0, 0]
+        #expect(mesh.previewPlateIndices.isEmpty)
+    }
+
     @Test("Empty mesh has zero bounding box")
     func emptyBoundingBox() {
         let mesh = MeshData(vertices: [], indices: [])

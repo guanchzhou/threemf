@@ -153,7 +153,6 @@ targets:
   ThreeMFMDImporter:
     type: bundle
     platform: macOS
-    productType: com.apple.product-type.spotlight-importer
     sources:
       - Sources/MDImporter
       - path: Sources/Shared

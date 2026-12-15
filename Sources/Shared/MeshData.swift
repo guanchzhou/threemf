@@ -191,6 +191,17 @@ public struct MeshData: Sendable {
         return BoundingBox(min: lo, max: hi)
     }
 
+    /// Populated plates in display order. An empty list means preview the full mesh.
+    var previewPlateIndices: [Int] {
+        guard plates.count > 1 else { return [] }
+        var populated = Set<Int>()
+        for index in trianglePlates where plates.indices.contains(index) {
+            populated.insert(index)
+            if populated.count == plates.count { break }
+        }
+        return plates.indices.filter { populated.contains($0) }
+    }
+
     /// Extracts the triangles belonging to a single plate (by `trianglePlates` index) into
     /// a standalone mesh with compacted, re-indexed vertices and normals. Materials are
     /// preserved (indices still valid); `plates` is carried over for labeling.
