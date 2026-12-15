@@ -5,6 +5,7 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 ## [Unreleased]
 
 ### Added
+- **Sliced Quick Look previews**: open the first available toolpath and use the plate arrows to load another on demand. `C` now also cycles through feature and filament colors. Bambu/Orca layer markers, configuration palettes, progress and tool changes are recognized; the info HUD shows plate estimates.
 - **Bambu plate data**: the standalone viewer reads a selected plate's embedded G-code. `threemf-cli thumbnail --plate N` supports sparse `.gcode.3mf` plate IDs. `info --bambu [--plate N]` returns print estimates, printer settings, warnings, filament slots and sequences without changing default `info` JSON. Spotlight adds print details to the existing description.
 
 ### Fixed

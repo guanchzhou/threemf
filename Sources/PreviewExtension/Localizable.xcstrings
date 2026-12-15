@@ -74,6 +74,12 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Feedrate heatmap" } }
       }
     },
+    "Feature" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Feature" } }
+      }
+    },
     "Filament" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -170,6 +176,12 @@
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Plate" } }
       }
     },
+    "Plate %d" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Plate %d" } }
+      }
+    },
     "Plate %d / %d" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -258,6 +270,12 @@
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Step G-code layers" } }
+      }
+    },
+    "Switch failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Switch failed" } }
       }
     },
     "Title" : {

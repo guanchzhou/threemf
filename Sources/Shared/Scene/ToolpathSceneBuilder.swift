@@ -16,6 +16,10 @@ public enum ToolpathSceneBuilder {
         case feedrate
         /// Single accent color regardless of segment role.
         case uniform
+        /// Bambu `; FEATURE:` / Orca `;TYPE:` classification.
+        case feature
+        /// Filament slot from `T` / `M620 S` (uses CONFIG palette when present).
+        case filament
     }
 
     private static let layerNodePrefix = "layer-"
@@ -40,7 +44,8 @@ public enum ToolpathSceneBuilder {
         modelNode.name = "toolpath"
         attachLayerCountMetadata(to: modelNode, layerCount: toolpath.layerCount)
 
-        addLayerNodes(to: modelNode, toolpath: toolpath, colorMode: colorMode)
+        let filamentPalette = toolpath.gcodeMetadata?.filamentColours ?? []
+        addLayerNodes(to: modelNode, toolpath: toolpath, colorMode: colorMode, filamentPalette: filamentPalette)
         if let range = visibleLayers {
             setVisibleLayers(range: range, on: modelNode)
         }
@@ -111,7 +116,8 @@ public enum ToolpathSceneBuilder {
             geometry: makeGeometry(
                 toolpath: toolpath,
                 colorMode: colorMode,
-                visibleLayers: nil
+                visibleLayers: nil,
+                filamentPalette: toolpath.gcodeMetadata?.filamentColours ?? []
             )
         )
         modelNode.name = "toolpath"
@@ -191,6 +197,7 @@ public enum ToolpathSceneBuilder {
         toolpath: ToolpathData
     ) {
         let layerCount = max(1, toolpath.layerCount)
+        let filamentPalette = toolpath.gcodeMetadata?.filamentColours ?? []
         let (minFeed, maxFeed) = feedrateBounds(toolpath.segments, for: colorMode)
         let grouped = segmentsByBucket(toolpath.segments, layerCount: layerCount)
         let material = makeLineMaterial()
@@ -202,6 +209,7 @@ public enum ToolpathSceneBuilder {
                 layerCount: layerCount,
                 minFeed: minFeed,
                 maxFeed: maxFeed,
+                filamentPalette: filamentPalette,
                 lineMaterial: material
             )
         }
@@ -260,13 +268,15 @@ public enum ToolpathSceneBuilder {
     public static func makeGeometry(
         toolpath: ToolpathData,
         colorMode: ColorMode,
-        visibleLayers: ClosedRange<Int>?
+        visibleLayers: ClosedRange<Int>?,
+        filamentPalette: [SIMD4<Float>] = []
     ) -> SCNGeometry {
         let filtered: [ToolpathSegment] = if let range = visibleLayers {
             toolpath.segments.filter { range.contains($0.layerIndex) }
         } else {
             toolpath.segments
         }
+        let palette = filamentPalette.isEmpty ? (toolpath.gcodeMetadata?.filamentColours ?? []) : filamentPalette
         let (minFeed, maxFeed) = feedrateBounds(filtered, for: colorMode)
         let material = makeLineMaterial()
         return makeGeometry(
@@ -275,6 +285,7 @@ public enum ToolpathSceneBuilder {
             layerCount: max(1, toolpath.layerCount),
             minFeed: minFeed,
             maxFeed: maxFeed,
+            filamentPalette: palette,
             lineMaterial: material
         )
     }
@@ -282,7 +293,8 @@ public enum ToolpathSceneBuilder {
     private static func addLayerNodes(
         to modelNode: SCNNode,
         toolpath: ToolpathData,
-        colorMode: ColorMode
+        colorMode: ColorMode,
+        filamentPalette: [SIMD4<Float>]
     ) {
         let layerCount = max(1, toolpath.layerCount)
         let (minFeed, maxFeed) = feedrateBounds(toolpath.segments, for: colorMode)
@@ -297,6 +309,7 @@ public enum ToolpathSceneBuilder {
                     layerCount: layerCount,
                     minFeed: minFeed,
                     maxFeed: maxFeed,
+                    filamentPalette: filamentPalette,
                     lineMaterial: material
                 )
             )
@@ -365,6 +378,7 @@ public enum ToolpathSceneBuilder {
         layerCount: Int,
         minFeed: Float,
         maxFeed: Float,
+        filamentPalette: [SIMD4<Float>],
         lineMaterial: SCNMaterial
     ) -> SCNGeometry {
         var verts: [simd_float3] = []
@@ -384,7 +398,8 @@ public enum ToolpathSceneBuilder {
                 colorMode: colorMode,
                 layerCount: layerCount,
                 minFeed: minFeed,
-                maxFeed: maxFeed
+                maxFeed: maxFeed,
+                filamentPalette: filamentPalette
             )
             colors.append(color)
             colors.append(color)
@@ -426,7 +441,8 @@ public enum ToolpathSceneBuilder {
         colorMode: ColorMode,
         layerCount: Int,
         minFeed: Float,
-        maxFeed: Float
+        maxFeed: Float,
+        filamentPalette: [SIMD4<Float>]
     ) -> simd_float3 {
         switch colorMode {
         case .layerRainbow:
@@ -443,6 +459,20 @@ public enum ToolpathSceneBuilder {
             return simd_float3(t, 0.4, 1 - t)
         case .uniform:
             return simd_float3(0.2, 0.6, 1.0)
+        case .feature:
+            let hue = Float(segment.featureKind.rawValue) / 13.0
+            return rainbow(t: min(max(hue, 0), 1))
+        case .filament:
+            let slot = Int(segment.filamentIndex)
+            if slot > 0, slot <= filamentPalette.count {
+                let c = filamentPalette[slot - 1]
+                return simd_float3(c.x, c.y, c.z)
+            }
+            if slot > 0 {
+                let t = Float((slot - 1) % 16) / 15.0
+                return rainbow(t: t)
+            }
+            return simd_float3(0.5, 0.5, 0.5)
         }
     }
 

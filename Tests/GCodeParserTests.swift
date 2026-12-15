@@ -413,4 +413,158 @@ final class GCodeParserTests: XCTestCase {
         let tp2 = try GCodeParser.parse(from: url2)
         XCTAssertEqual(tp2.segments.count, 1)
     }
+
+    func testParse_bambuChangeLayerAndZHeight_layerSemantics() throws {
+        let gcode = """
+        G0 X0 Y0 Z0.2
+        G1 X10 Y0 E1
+        ; CHANGE_LAYER
+        ; Z_HEIGHT: 0.4
+        G0 Z0.4
+        G1 X10 Y10 E2
+        """
+        let data = Data(gcode.utf8)
+        let toolpath = try GCodeParser.parse(data: data)
+        XCTAssertEqual(toolpath.layerCount, 2)
+        XCTAssertEqual(toolpath.segments[0].layerIndex, 0)
+        XCTAssertEqual(toolpath.segments[2].layerIndex, 1)
+        XCTAssertEqual(toolpath.segments[3].layerIndex, 1)
+    }
+
+    func testParse_changeLayerWithZLift_doesNotDoubleCountLayer() throws {
+        let gcode = """
+        G0 X0 Y0 Z0.2
+        G1 X10 Y0 E1
+        ; CHANGE_LAYER
+        ; Z_HEIGHT: 0.4
+        G0 X0 Y0 Z0.4
+        G1 X10 Y10 E2
+        ; CHANGE_LAYER
+        ; Z_HEIGHT: 0.6
+        G0 Z0.6
+        G1 X0 Y10 E3
+        """
+        let toolpath = try GCodeParser.parse(data: Data(gcode.utf8))
+        XCTAssertEqual(toolpath.layerCount, 3)
+        XCTAssertEqual(Set(toolpath.segments.map(\.layerIndex)), [0, 1, 2])
+    }
+
+    func testParse_featureAndTypeComments_tagSegments() throws {
+        let gcode = """
+        G0 X0 Y0 Z0.2
+        ; FEATURE: Outer wall
+        G1 X10 Y0 E1
+        ;TYPE:Internal infill
+        G1 X10 Y10 E2
+        """
+        let toolpath = try GCodeParser.parse(data: Data(gcode.utf8))
+        XCTAssertEqual(toolpath.segments[1].featureKind, .outerWall)
+        XCTAssertEqual(toolpath.segments[2].featureKind, .internalInfill)
+    }
+
+    func testParse_toolChangeAndM620_sentinelIgnored() throws {
+        let gcode = """
+        G0 X0 Y0 Z0.2
+        T1
+        G1 X10 Y0 E1
+        M620 S255
+        G1 X20 Y0 E2
+        M620 S0
+        G1 X30 Y0 E3
+        """
+        let toolpath = try GCodeParser.parse(data: Data(gcode.utf8))
+        XCTAssertEqual(toolpath.segments[1].filamentIndex, 2)
+        XCTAssertEqual(toolpath.segments[2].filamentIndex, 2)
+        XCTAssertEqual(toolpath.segments[3].filamentIndex, 1)
+    }
+
+    func testToolZeroAndAMSConfirmationUseOneBasedSlots() throws {
+        let gcode = """
+        T1
+        G1 X1 E1
+        T0
+        G1 X2 E2
+        M620 S3A
+        G1 X3 E3
+        M621 S3A
+        G1 X4 E4
+        M620.1 S0 F600
+        T1000
+        G1 X5 E5
+        """
+        let path = try GCodeParser.parse(data: Data(gcode.utf8))
+        XCTAssertEqual(path.segments.map(\.filamentIndex), [2, 1, 4, 4, 4])
+    }
+
+    func testParse_m73_storesMetadataWithoutAffectingEstimatedSeconds() throws {
+        let gcode = """
+        G0 X0 Y0 Z0.2 F600
+        M73 P25 R99
+        G1 X10 Y0 E1 F600
+        """
+        let toolpath = try GCodeParser.parse(data: Data(gcode.utf8))
+        XCTAssertEqual(toolpath.estimatedSeconds, 1.02, accuracy: 0.02)
+        XCTAssertEqual(toolpath.gcodeMetadata?.m73ProgressPercent, 25)
+        XCTAssertEqual(toolpath.gcodeMetadata?.m73RemainingMinutes, 99)
+    }
+
+    func testParse_headerAndConfigBlocks_boundedMetadata() throws {
+        let gcode = """
+        ; HEADER_BLOCK_START
+        ; machine: Bench Printer
+        ; HEADER_BLOCK_END
+        ; CONFIG_BLOCK_START
+        ; filament_colour = #FF0000;#00FF00
+        ; CONFIG_BLOCK_END
+        G0 X0 Y0 Z0.2
+        G1 X1 Y0 E1
+        """
+        let toolpath = try GCodeParser.parse(data: Data(gcode.utf8))
+        XCTAssertEqual(toolpath.gcodeMetadata?.machine, "Bench Printer")
+        XCTAssertEqual(toolpath.gcodeMetadata?.filamentColours, [SIMD4(1, 0, 0, 1), SIMD4(0, 1, 0, 1)])
+    }
+
+    func testZHeightMarkersWithoutExplicitLayerChanges() throws {
+        let program = """
+        ; Z_HEIGHT: 0.2
+        G1 X1 E1
+        ; Z_HEIGHT: 0.4
+        G1 X2 E2
+        ; Z_HEIGHT: 0.4
+        G1 X3 E3
+        """
+        let path = try GCodeParser.parse(data: Data(program.utf8))
+        XCTAssertEqual(path.segments.map(\.layerIndex), [0, 1, 1])
+    }
+
+    func testAMSPalettesAndFeatureTags() throws {
+        for count in [4, 8, 16] {
+            let colours = Array(repeating: "#0099FFFF", count: count).joined(separator: ";")
+            let program = """
+            ; CONFIG_BLOCK_START
+            ; filament_colour = \(colours)
+            ; CONFIG_BLOCK_END
+            T\(count - 1)
+            ; FEATURE: Outer wall
+            G1 X1 E1
+            """
+            let path = try GCodeParser.parse(data: Data(program.utf8))
+            XCTAssertEqual(path.gcodeMetadata?.filamentColours.count, count)
+            XCTAssertEqual(path.segments.first?.filamentIndex, UInt8(count))
+            XCTAssertEqual(path.segments.first?.featureKind, .outerWall)
+        }
+    }
+
+    func testParse_travelFallbackWithoutChangeLayer_unchanged() throws {
+        let gcode = """
+        G0 X0 Y0 Z0.2
+        G1 X10 Y0 E1
+        G0 X0 Y0 Z0.4
+        G1 X10 Y0 E2
+        """
+        let url = try writeTempFile(string: gcode)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let toolpath = try GCodeParser.parse(from: url)
+        XCTAssertEqual(toolpath.layerCount, 2)
+    }
 }

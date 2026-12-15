@@ -93,6 +93,61 @@ final class PreviewExtensionTests: XCTestCase {
         }
     }
 
+    func testSlicedArchivePrefersToolpathAndSwitchesSparsePlates() async throws {
+        try await withHarness { h in
+            let url = try makeArchive(entries: [
+                ("Metadata/plate_7.gcode", Data("G1 X7 E1\nG1 X8 E2\n".utf8)),
+                ("Metadata/plate_1.png", TestPNG.tiny1x1),
+                ("Metadata/plate_1.gcode", Data("G1 X1 E1\n".utf8)),
+            ])
+            defer { try? FileManager.default.removeItem(at: url) }
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: url)
+            XCTAssertEqual(vc.currentToolpath?.totalSegmentCount, 1)
+            XCTAssertNotNil(vc.currentSceneView?.scene?.rootNode.childNode(withName: "toolpath", recursively: false))
+            XCTAssertNil(vc.currentPlateImageView)
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "", keyCode: 124)))
+            await waitUntil { vc.currentToolpath?.totalSegmentCount == 2 }
+            XCTAssertEqual(vc.currentToolpath?.totalSegmentCount, 2)
+            XCTAssertTrue(vc.currentPlateLabel?.stringValue.contains("7") == true)
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "", keyCode: 123)))
+            await waitUntil { vc.currentToolpath?.totalSegmentCount == 1 }
+            XCTAssertEqual(vc.currentToolpath?.totalSegmentCount, 1)
+            let project = try makeSmall3MF()
+            defer { try? FileManager.default.removeItem(at: project) }
+            try await loadPreview(vc: vc, url: project)
+            XCTAssertNil(vc.currentToolpath)
+            XCTAssertNil(vc.currentPlateLabel)
+        }
+    }
+
+    func testSlicedFallbackAndRapidPlateChanges() async throws {
+        try await withHarness { h in
+            let fallback = try makeArchive(entries: [
+                ("Metadata/plate_1.gcode", Data("; blank plate\n".utf8)),
+                ("Metadata/plate_1.png", TestPNG.tiny1x1),
+            ])
+            let multi = try makeArchive(entries: [1, 3, 7].map {
+                ("Metadata/plate_\($0).gcode", Data("G1 X\($0) E1\n".utf8))
+            })
+            defer {
+                try? FileManager.default.removeItem(at: fallback)
+                try? FileManager.default.removeItem(at: multi)
+            }
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: fallback)
+            XCTAssertNotNil(vc.currentPlateImageView)
+            try await loadPreview(vc: vc, url: multi)
+            for _ in 0 ..< 2 {
+                XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "", keyCode: 124)))
+            }
+            await waitUntil { vc.currentToolpath?.segments.last?.end.x == 7 }
+            XCTAssertEqual(vc.currentToolpath?.segments.last?.end.x, 7)
+        }
+    }
+
     func testHUD_togglePersistenceKeyboardHelpAndShow3D() async throws {
         try await withHarness { h in
             let large3MF = try makeLargePlate3MF()

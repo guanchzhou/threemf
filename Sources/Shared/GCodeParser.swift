@@ -101,6 +101,17 @@ public enum GCodeParser {
         var boundsMin = simd_float3.zero
         var boundsMax = simd_float3.zero
         var hitSegmentCap = false
+        var slicerLayerMarkers = false
+        var previousMarkerZ: Float?
+        var currentFeature = ToolpathFeatureKind.unknown
+        var currentFilament: UInt8 = 0
+        var m73Progress: Float?
+        var m73Remaining: Float?
+        var headerMachine: String?
+        var headerSlicer: String?
+        var configFilamentColours: [SIMD4<Float>] = []
+        var headerBlockActive = false
+        var configBlockActive = false
 
         try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
@@ -138,7 +149,9 @@ public enum GCodeParser {
                         end: end,
                         extrudes: extrudes,
                         feedrate: feedrate,
-                        layerIndex: layerIndex
+                        layerIndex: layerIndex,
+                        featureKind: currentFeature,
+                        filamentIndex: currentFilament
                     )
                     if computesStatistics {
                         let len = Double(segment.length)
@@ -166,7 +179,80 @@ public enum GCodeParser {
                 }
             }
 
+            func applyChangeLayerMarker() {
+                slicerLayerMarkers = true
+                if extrudedOnCurrentLayer {
+                    layerIndex += 1
+                    extrudedOnCurrentLayer = false
+                }
+            }
+
+            func processCommentLine(_ lineStart: Int, _ lineEnd: Int) {
+                var p = lineStart
+                while p < lineEnd, base[p] == 0x20 || base[p] == 0x09 {
+                    p += 1
+                }
+                guard p < lineEnd, base[p] == 0x3B else { return }
+                p += 1
+                while p < lineEnd, base[p] == 0x20 || base[p] == 0x09 {
+                    p += 1
+                }
+                guard p < lineEnd else { return }
+
+                if GCodeCommentScanner.matches(base, p, lineEnd, GCodeCommentScanner.headerBlockStart) {
+                    headerBlockActive = true
+                    return
+                }
+                if GCodeCommentScanner.matches(base, p, lineEnd, GCodeCommentScanner.headerBlockEnd) {
+                    headerBlockActive = false
+                    return
+                }
+                if GCodeCommentScanner.matches(base, p, lineEnd, GCodeCommentScanner.configBlockStart) {
+                    configBlockActive = true
+                    return
+                }
+                if GCodeCommentScanner.matches(base, p, lineEnd, GCodeCommentScanner.configBlockEnd) {
+                    configBlockActive = false
+                    return
+                }
+
+                if GCodeCommentScanner.matches(base, p, lineEnd, GCodeCommentScanner.changeLayer) {
+                    applyChangeLayerMarker()
+                    return
+                }
+
+                if let z = GCodeCommentScanner.parseZHeight(base, p, lineEnd) {
+                    if let previousMarkerZ, z > previousMarkerZ + 0.001, extrudedOnCurrentLayer {
+                        applyChangeLayerMarker()
+                    }
+                    previousMarkerZ = z
+                    return
+                }
+
+                if let feature = GCodeCommentScanner.parseFeatureOrType(base, p, lineEnd) {
+                    currentFeature = feature
+                    return
+                }
+
+                if headerBlockActive || configBlockActive {
+                    GCodeCommentScanner.ingestBlockLine(
+                        base, p, lineEnd,
+                        headerBlock: headerBlockActive,
+                        machine: &headerMachine,
+                        slicer: &headerSlicer,
+                        filamentColours: &configFilamentColours
+                    )
+                }
+            }
+
             func noteLayer(forZ newZ: Float, extrudes: Bool) {
+                if slicerLayerMarkers {
+                    if extrudes {
+                        extrudedOnCurrentLayer = true
+                        lastExtrudedZ = newZ
+                    }
+                    return
+                }
                 if lastLayerZ == -.infinity {
                     layerIndex = 0
                     lastLayerZ = newZ
@@ -240,7 +326,11 @@ public enum GCodeParser {
                 while p < lineEnd, base[p] == 0x20 || base[p] == 0x09 {
                     p += 1
                 }
-                if p >= lineEnd || base[p] == 0x3B {
+                if p >= lineEnd {
+                    continue
+                }
+                if base[p] == 0x3B {
+                    processCommentLine(lineStart, lineEnd)
                     continue
                 }
 
@@ -255,6 +345,23 @@ public enum GCodeParser {
                 let letter = base[p]
                 let isG = letter == 0x47 || letter == 0x67 // G or g
                 let isM = letter == 0x4D || letter == 0x6D // M or m
+                let isT = letter == 0x54 || letter == 0x74 // T or t
+                if isT {
+                    p += 1
+                    var toolNum = 0
+                    var sawDigit = false
+                    while p < endOfCode, base[p] >= 0x30, base[p] <= 0x39 {
+                        sawDigit = true
+                        if toolNum <= 9999 {
+                            toolNum = toolNum * 10 + Int(base[p] - 0x30)
+                        }
+                        p += 1
+                    }
+                    if sawDigit, toolNum < 255 {
+                        currentFilament = UInt8(toolNum + 1)
+                    }
+                    continue
+                }
                 guard isG || isM else { continue }
                 p += 1
 
@@ -278,12 +385,50 @@ public enum GCodeParser {
                     continue
                 }
 
-                // Standalone modal lines (M82/M83, G90/G91, G17/G18/G19).
+                // Standalone modal lines (M82/M83/M73/M620, G90/G91, G17/G18/G19).
                 if isM {
                     if cmdNum == 82 {
                         absoluteE = true
-                    } else if cmdNum == 83 {
+                        continue
+                    }
+                    if cmdNum == 83 {
                         absoluteE = false
+                        continue
+                    }
+                    if cmdNum == 73 || cmdNum == 620 || cmdNum == 621 {
+                        // M620.1 sets purge parameters, not the active AMS slot.
+                        if p < endOfCode, base[p] == 0x2E { continue }
+                        var scan = p
+                        while scan < endOfCode, base[scan] != 0x3B {
+                            skipWhitespaceAndParens(&scan, limit: endOfCode)
+                            guard scan < endOfCode, base[scan] != 0x3B else { break }
+                            let key = base[scan]
+                            scan += 1
+                            let valStart = scan
+                            while scan < endOfCode, base[scan] != 0x3B {
+                                let c = base[scan]
+                                if c == 0x20 || c == 0x09 || c == 0x28 { break }
+                                let isLetter = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+                                if isLetter { break }
+                                scan += 1
+                            }
+                            guard scan > valStart else { continue }
+                            let value = parseFloat(base: base, start: valStart, end: scan)
+                            if cmdNum == 73 {
+                                if key == 0x50 || key == 0x70, value.isFinite {
+                                    m73Progress = value
+                                } else if key == 0x52 || key == 0x72, value.isFinite {
+                                    m73Remaining = value
+                                } else if key == 0x51 || key == 0x71, value.isFinite {
+                                    m73Progress = value
+                                } else if key == 0x53 || key == 0x73, value.isFinite {
+                                    m73Remaining = value
+                                }
+                            } else if key == 0x53 || key == 0x73, let slot = UInt8(exactly: value), slot < 255 {
+                                currentFilament = slot + 1
+                            }
+                        }
+                        continue
                     }
                     continue
                 }
@@ -562,6 +707,19 @@ public enum GCodeParser {
         let safeTravel = totalTravelDouble.isFinite
             ? Float(min(max(totalTravelDouble, 0), maxFloatAsDouble))
             : 0
+        let gcodeMetadata: GCodePrintMetadata? = if headerMachine != nil || headerSlicer != nil
+            || m73Progress != nil || m73Remaining != nil || !configFilamentColours.isEmpty
+        {
+            GCodePrintMetadata(
+                machine: headerMachine,
+                slicer: headerSlicer,
+                m73ProgressPercent: m73Progress,
+                m73RemainingMinutes: m73Remaining,
+                filamentColours: configFilamentColours
+            )
+        } else {
+            nil
+        }
         return ToolpathData(
             segments: segments,
             totalSegmentCount: totalEmittedSegments,
@@ -569,6 +727,7 @@ public enum GCodeParser {
             totalExtrudedMM: safeExtruded,
             totalTravelMM: safeTravel,
             estimatedSeconds: safeSeconds,
+            gcodeMetadata: gcodeMetadata,
             precomputedBoundingBox: BoundingBox(min: boundsMin, max: boundsMax)
         )
     }
@@ -589,6 +748,231 @@ public enum GCodeParser {
     /// Inline float parser over a byte range. Handles sign, fraction, exponent.
     @inline(__always)
     private static func parseFloat(base: UnsafePointer<UInt8>, start: Int, end: Int) -> Float {
+        FastFloatParser.parse(base: base, start: start, end: end)
+    }
+}
+
+// MARK: - Bambu/Orca comment scanner (byte-oriented, no per-move heap allocs)
+
+private enum GCodeCommentScanner {
+    static let changeLayer: [UInt8] = Array("CHANGE_LAYER".utf8)
+    static let headerBlockStart: [UInt8] = Array("HEADER_BLOCK_START".utf8)
+    static let headerBlockEnd: [UInt8] = Array("HEADER_BLOCK_END".utf8)
+    static let configBlockStart: [UInt8] = Array("CONFIG_BLOCK_START".utf8)
+    static let configBlockEnd: [UInt8] = Array("CONFIG_BLOCK_END".utf8)
+    static let zHeight: [UInt8] = Array("Z_HEIGHT".utf8)
+    static let featureTag: [UInt8] = Array("FEATURE:".utf8)
+    static let typeTag: [UInt8] = Array("TYPE:".utf8)
+
+    static let maxHeaderStringLen = 128
+    static let maxFilamentColours = 16
+
+    @inline(__always)
+    static func asciiLower(_ b: UInt8) -> UInt8 {
+        if b >= 0x41, b <= 0x5A { return b + 0x20 }
+        return b
+    }
+
+    static func matches(_ base: UnsafePointer<UInt8>, _ start: Int, _ end: Int, _ token: [UInt8]) -> Bool {
+        guard start + token.count <= end else { return false }
+        for i in 0 ..< token.count where asciiLower(base[start + i]) != asciiLower(token[i]) {
+            return false
+        }
+        return true
+    }
+
+    static func parseZHeight(_ base: UnsafePointer<UInt8>, _ start: Int, _ end: Int) -> Float? {
+        guard matches(base, start, end, zHeight) else { return nil }
+        var p = start + zHeight.count
+        while p < end, base[p] == 0x20 || base[p] == 0x09 || base[p] == 0x3A {
+            p += 1
+        }
+        guard p < end else { return nil }
+        let value = GCodeParser.parseFloatForComments(base: base, start: p, end: end)
+        return value.isFinite ? value : nil
+    }
+
+    static func parseFeatureOrType(_ base: UnsafePointer<UInt8>, _ start: Int, _ end: Int) -> ToolpathFeatureKind? {
+        var labelStart: Int?
+        if matches(base, start, end, featureTag) {
+            labelStart = start + featureTag.count
+        } else if matches(base, start, end, typeTag) {
+            labelStart = start + typeTag.count
+        }
+        guard var p = labelStart else { return nil }
+        while p < end, base[p] == 0x20 || base[p] == 0x09 {
+            p += 1
+        }
+        return classifyFeature(base, p, end)
+    }
+
+    static func classifyFeature(_ base: UnsafePointer<UInt8>, _ start: Int, _ end: Int) -> ToolpathFeatureKind {
+        if matchesPhrase(base, start, end, "outer wall")
+            || matchesPhrase(base, start, end, "external perimeter")
+        {
+            return .outerWall
+        }
+        if matchesPhrase(base, start, end, "inner wall")
+            || matchesPhrase(base, start, end, "internal perimeter")
+        {
+            return .innerWall
+        }
+        if matchesPhrase(base, start, end, "perimeter") {
+            return .innerWall
+        }
+        if matchesPhrase(base, start, end, "sparse infill") {
+            return .sparseInfill
+        }
+        if matchesPhrase(base, start, end, "internal infill") || matchesPhrase(base, start, end, "infill") {
+            return .internalInfill
+        }
+        if matchesPhrase(base, start, end, "top surface") || matchesPhrase(base, start, end, "top solid infill") {
+            return .topSurface
+        }
+        if matchesPhrase(base, start, end, "bottom surface") || matchesPhrase(base, start, end, "bottom solid infill") {
+            return .bottomSurface
+        }
+        if matchesPhrase(base, start, end, "bridge") {
+            return .bridge
+        }
+        if matchesPhrase(base, start, end, "support") || matchesPhrase(base, start, end, "support material") {
+            return .support
+        }
+        if matchesPhrase(base, start, end, "skirt") {
+            return .skirt
+        }
+        if matchesPhrase(base, start, end, "brim") {
+            return .brim
+        }
+        if matchesPhrase(base, start, end, "gap fill") {
+            return .gapFill
+        }
+        if matchesPhrase(base, start, end, "overhang") {
+            return .overhang
+        }
+        return .unknown
+    }
+
+    static func matchesPhrase(_ base: UnsafePointer<UInt8>, _ start: Int, _ end: Int, _ phrase: String) -> Bool {
+        let token = Array(phrase.utf8)
+        return matches(base, start, end, token)
+    }
+
+    static func ingestBlockLine(
+        _ base: UnsafePointer<UInt8>,
+        _ start: Int,
+        _ end: Int,
+        headerBlock: Bool,
+        machine: inout String?,
+        slicer: inout String?,
+        filamentColours: inout [SIMD4<Float>]
+    ) {
+        var p = start
+        while p < end, base[p] == 0x20 || base[p] == 0x09 {
+            p += 1
+        }
+        let keyStart = p
+        while p < end {
+            let c = base[p]
+            if c == 0x3A || c == 0x3D || c == 0x20 || c == 0x09 {
+                break
+            }
+            p += 1
+        }
+        guard p > keyStart, p - keyStart <= 64 else { return }
+        let keyLower = String(bytes: (keyStart ..< p).map { asciiLower(base[$0]) }, encoding: .ascii)
+        while p < end, base[p] == 0x3A || base[p] == 0x3D || base[p] == 0x20 || base[p] == 0x09 {
+            p += 1
+        }
+        guard p < end else { return }
+        let valStart = p
+        while p < end, base[p] != 0x3B {
+            p += 1
+        }
+        guard headerBlock else {
+            if keyLower == "filament_colour", filamentColours.count < maxFilamentColours {
+                appendFilamentColours(from: base, valStart: valStart, valEnd: end, into: &filamentColours)
+            }
+            return
+        }
+        let value = boundedAsciiString(base, valStart, p, maxLen: maxHeaderStringLen)
+        switch keyLower {
+        case "machine", "printer_model":
+            if machine == nil { machine = value }
+        case "slicer", "generator":
+            if slicer == nil { slicer = value }
+        default:
+            break
+        }
+    }
+
+    static func appendFilamentColours(
+        from base: UnsafePointer<UInt8>,
+        valStart: Int,
+        valEnd: Int,
+        into colours: inout [SIMD4<Float>]
+    ) {
+        var i = valStart
+        while i < valEnd, colours.count < maxFilamentColours {
+            while i < valEnd, base[i] == 0x20 || base[i] == 0x09 || base[i] == 0x3B {
+                i += 1
+            }
+            guard i < valEnd, base[i] == 0x23 else { break }
+            let start = i
+            while i < valEnd, base[i] != 0x3B, base[i] != 0x20, base[i] != 0x09 { i += 1 }
+            guard let colour = parseHexColor(base, start: start, end: i) else { break }
+            colours.append(colour)
+        }
+    }
+
+    static func parseHexColor(_ base: UnsafePointer<UInt8>, start: Int, end: Int) -> SIMD4<Float>? {
+        guard start < end, base[start] == 0x23 else { return nil }
+        let len = end - start
+        guard len == 7 || len == 9 else { return nil }
+        var value: UInt64 = 0
+        for k in (start + 1) ..< end {
+            guard let nibble = hexNibble(base[k]) else { return nil }
+            value = (value << 4) | UInt64(nibble)
+        }
+        if len == 7 {
+            let r = Float((value >> 16) & 0xFF) / 255
+            let g = Float((value >> 8) & 0xFF) / 255
+            let b = Float(value & 0xFF) / 255
+            return SIMD4<Float>(r, g, b, 1)
+        }
+        let r = Float((value >> 24) & 0xFF) / 255
+        let g = Float((value >> 16) & 0xFF) / 255
+        let b = Float((value >> 8) & 0xFF) / 255
+        let a = Float(value & 0xFF) / 255
+        return SIMD4<Float>(r, g, b, a)
+    }
+
+    static func hexNibble(_ byte: UInt8) -> Int? {
+        switch byte {
+        case 0x30 ... 0x39: Int(byte - 0x30)
+        case 0x41 ... 0x46: Int(byte - 0x41 + 10)
+        case 0x61 ... 0x66: Int(byte - 0x61 + 10)
+        default: nil
+        }
+    }
+
+    static func boundedAsciiString(_ base: UnsafePointer<UInt8>, _ start: Int, _ end: Int, maxLen: Int) -> String? {
+        var p = start
+        while p < end, base[p] == 0x20 || base[p] == 0x09 {
+            p += 1
+        }
+        var q = end
+        while q > p, base[q - 1] == 0x20 || base[q - 1] == 0x09 {
+            q -= 1
+        }
+        guard q > p else { return nil }
+        let capped = min(q - p, maxLen)
+        return String(bytes: UnsafeBufferPointer(start: base + p, count: capped), encoding: .utf8)
+    }
+}
+
+private extension GCodeParser {
+    static func parseFloatForComments(base: UnsafePointer<UInt8>, start: Int, end: Int) -> Float {
         FastFloatParser.parse(base: base, start: start, end: end)
     }
 }

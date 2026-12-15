@@ -9,22 +9,18 @@ private let log = Logger(subsystem: "com.andreymaltsev.3mf-quicklook", category:
 /// The one `ThreeMFArchive` opened for a previewed file. `ThreeMFArchive` is not thread-safe,
 /// so the archive is opened and used only on `queue`.
 private final class PreviewArchiveSession: @unchecked Sendable {
-    private let url: URL
     private let queue = DispatchQueue(label: "com.andreymaltsev.3mf-quicklook.preview.archive", qos: .userInitiated)
     private var archive: ThreeMFArchive?
-    private var didOpen = false
 
-    init(url: URL) {
-        self.url = url
+    init(url: URL, cancellation: ParseCancellation) {
+        queue.async {
+            self.archive = try? ThreeMFArchive(url: url, cancellation: cancellation)
+        }
     }
 
     /// Runs `body` on the session queue with the archive, or nil when it cannot be opened.
     func async(_ body: @escaping @Sendable (ThreeMFArchive?) -> Void) {
         queue.async {
-            if !self.didOpen {
-                self.didOpen = true
-                self.archive = try? ThreeMFArchive(url: self.url)
-            }
             body(self.archive)
         }
     }
@@ -70,6 +66,8 @@ private struct PreviewContentState {
     var activeMeshBounds: BoundingBox?
     var plates: [ThreeMFExtractor.PlateThumbnail] = []
     var meshPlates: [PlateInfo] = []
+    var slicedPlates: [Int] = []
+    var requestedSliceIndex: Int?
     var currentPlateIndex: Int = 0
     var plateInfoByNumber: [Int: BambuPlateInfo] = [:]
     var plateInfoRequested: Set<Int> = []
@@ -218,6 +216,10 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         scnView
     }
 
+    var currentToolpath: ToolpathData? {
+        state.loadedToolpath
+    }
+
     var currentPlateImageView: NSImageView? {
         plateImageView
     }
@@ -298,9 +300,33 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
         switch ext {
         case "3mf":
-            let session = PreviewArchiveSession(url: url)
+            let session = PreviewArchiveSession(url: url, cancellation: cancellation)
             archiveSession = session
-            prepare3MFPreview(session: session, load: load, fileSize: fileSize, handler: handler)
+            session.async { archive in
+                let numbers = archive?.gcodePlateNumbers ?? []
+                DispatchQueue.main.async {
+                    guard self.isPreviewLoadCurrent(loadGeneration) else { return h(nil) }
+                    guard !numbers.isEmpty else {
+                        self.prepare3MFPreview(session: session, load: load, fileSize: fileSize, handler: h)
+                        return
+                    }
+                    self.state.slicedPlates = numbers
+                    self.loadSlicedPlate(at: 0, session: session, cancellation: cancellation) { error in
+                        if error != nil, self.isPreviewLoadCurrent(loadGeneration) {
+                            self.state.slicedPlates = []
+                            self.prepare3MFPreview(
+                                session: session,
+                                load: load,
+                                fileSize: fileSize,
+                                preferImage: true,
+                                handler: h
+                            )
+                        } else {
+                            h(nil)
+                        }
+                    }
+                }
+            }
         case "stl":
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -415,6 +441,52 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         )
     }
 
+    private func loadSlicedPlate(
+        at index: Int,
+        session: PreviewArchiveSession,
+        cancellation: ParseCancellation,
+        completion: @escaping @MainActor (Error?) -> Void
+    ) {
+        let number = state.slicedPlates[index]
+        let mode = state.toolpathColorMode
+        let generation = previewLoadGeneration
+        session.async { archive in
+            do {
+                try cancellation.check()
+                guard let archive else { throw ThreeMFMeshParserError.cannotOpenArchive }
+                let data = try archive.parsePlateToolpath(
+                    number,
+                    limits: .quickLook,
+                    cancellation: cancellation,
+                    outputSegmentBudget: ResourceLimits.quickLook.previewGCodeSegments,
+                    computesStatistics: true
+                )
+                try cancellation.check()
+                let prepared = PreparedToolpathScene(
+                    toolpath: data, scene: ToolpathSceneBuilder.buildScene(from: data, colorMode: mode)
+                )
+                DispatchQueue.main.async {
+                    guard self.isPreviewLoadCurrent(generation), !cancellation.isCancelled else {
+                        return completion(nil)
+                    }
+                    self.teardownActiveViews(preservingArchiveSession: true)
+                    self.view.subviews.forEach { $0.removeFromSuperview() }
+                    self.state.currentPlateIndex = index
+                    self.state.requestedSliceIndex = nil
+                    self.state.toolpathColorMode = mode
+                    self.showPreparedToolpathScene(prepared)
+                    if self.state.slicedPlates.count > 1 { self.showPlateLabel() }
+                    self.requestPlateInfoIfNeeded()
+                    completion(nil)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion(self.isPreviewLoadCurrent(generation) && !cancellation.isCancelled ? error : nil)
+                }
+            }
+        }
+    }
+
     /// Renders a prepared G-code toolpath scene in the `ZoomSCNView`.
     private func showPreparedToolpathScene(_ prepared: PreparedToolpathScene) {
         let toolpath = prepared.toolpath
@@ -478,7 +550,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     private func cycleToolpathColorMode() {
         guard let toolpath = state.loadedToolpath, let node = toolpathModelNode else { return }
         let order: [ToolpathSceneBuilder.ColorMode] = [
-            .layerRainbow, .travelVsExtrusion, .feedrate, .uniform,
+            .layerRainbow, .travelVsExtrusion, .feedrate, .uniform, .feature, .filament,
         ]
         let nextIndex = (order.firstIndex(of: state.toolpathColorMode) ?? 0) + 1
         state.toolpathColorMode = order[nextIndex % order.count]
@@ -494,6 +566,8 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         case .travelVsExtrusion: String(localized: "Travel vs extrusion")
         case .feedrate: String(localized: "Feedrate heatmap")
         case .uniform: String(localized: "Uniform")
+        case .feature: String(localized: "Feature")
+        case .filament: String(localized: "Filament")
         }
         return ToolpathHUDStats(
             segmentCount: toolpath.totalSegmentCount,
@@ -503,7 +577,8 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             estimatedSeconds: toolpath.estimatedSeconds,
             dimensionsMM: toolpath.boundingBox.dimensions,
             fileSize: state.fileSizeBytes,
-            colorMode: modeLabel
+            colorMode: modeLabel,
+            bambuPlate: state.plateInfoByNumber[currentPlateNumber]
         )
     }
 
@@ -549,12 +624,13 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         session: PreviewArchiveSession,
         load: PreviewLoad,
         fileSize: Int64,
+        preferImage: Bool = false,
         handler: @escaping (Error?) -> Void
     ) {
         nonisolated(unsafe) let h = handler
         let loadGeneration = load.generation
 
-        if fileSize > 0, fileSize < Self.autoLoad3DSizeThreshold {
+        if !preferImage, fileSize > 0, fileSize < Self.autoLoad3DSizeThreshold {
             load3MFScene(session: session, load: load, fileSize: fileSize, handler: handler)
             return
         }
@@ -593,7 +669,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 self.installOverlayChrome { hud in
                     hud.updatePlatePreview(
                         fileSize: fileSize,
-                        plateNumber: 1,
+                        plateNumber: self.currentPlateNumber,
                         plateCount: max(1, plates.count),
                         bambuPlate: nil
                     )
@@ -636,7 +712,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 )
                 let plateNum = mesh.plates.first?.id ?? 1
                 let plateInfo = shouldExtractPlateInfo
-                    ? ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive)
+                    ? ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive, cancellation: cancellation)
                     : nil
                 let prepared = try Self.prepareMeshScene(
                     from: mesh,
@@ -719,7 +795,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
             stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -4),
 
             pill.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
-            pill.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+            pill.bottomAnchor.constraint(equalTo: layerScrubber?.topAnchor ?? view.bottomAnchor, constant: -10),
             pill.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -110),
         ])
         plateLabel = label
@@ -750,6 +826,9 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 
     private func plateLabelText() -> String {
+        if let number = state.slicedPlates[safe: state.currentPlateIndex] {
+            return String(format: String(localized: "Plate %d"), number)
+        }
         if scnView != nil, state.meshPlates.count > 1 {
             let base = String(
                 format: String(localized: "Plate %d / %d"),
@@ -761,6 +840,9 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         }
         let n = state.plates.count
         let i = state.currentPlateIndex + 1
+        if currentPlateNumber != i {
+            return String(format: String(localized: "Plate %d"), currentPlateNumber)
+        }
         return String(
             format: String(localized: "Plate %d / %d"),
             i, n
@@ -768,6 +850,19 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     }
 
     private func cyclePlate(_ direction: Int) {
+        if state.slicedPlates.count > 1, let session = archiveSession {
+            let count = state.slicedPlates.count
+            let next = ((state.requestedSliceIndex ?? state.currentPlateIndex) + direction + count) % count
+            state.requestedSliceIndex = next
+            plateSwitchCancellation?.cancel()
+            let token = ParseCancellation()
+            plateSwitchCancellation = token
+            loadSlicedPlate(at: next, session: session, cancellation: token) { [weak self] error in
+                guard let self, error != nil else { return }
+                self.plateLabel?.stringValue = self.plateLabelText() + " · " + String(localized: "Switch failed")
+            }
+            return
+        }
         if scnView != nil, state.meshPlates.count > 1 {
             state.currentPlateIndex = (state.currentPlateIndex + direction + state.meshPlates.count)
                 % state.meshPlates.count
@@ -783,7 +878,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         let plateNum = plate.index ?? (next + 1)
         hudView?.updatePlatePreview(
             fileSize: state.fileSizeBytes,
-            plateNumber: next + 1,
+            plateNumber: plateNum,
             plateCount: state.plates.count,
             bambuPlate: state.plateInfoByNumber[plateNum]
         )
@@ -873,7 +968,11 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 var plateInfo = existingPlateInfos[plateNum]
                 var didExtractPlateInfo = false
                 if plateInfo == nil, shouldExtractPlateInfo {
-                    plateInfo = ThreeMFExtractor.extractPlateInfo(plateIndex: plateNum, from: archive)
+                    plateInfo = ThreeMFExtractor.extractPlateInfo(
+                        plateIndex: plateNum,
+                        from: archive,
+                        cancellation: load.cancellation
+                    )
                     didExtractPlateInfo = plateInfo != nil
                 }
                 let prepared = try Self.prepareMeshScene(
@@ -1165,13 +1264,15 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
     // MARK: - HUD
 
     private var currentPlateNumber: Int {
-        state.meshPlates[safe: state.currentPlateIndex]?.id
+        state.slicedPlates[safe: state.currentPlateIndex]
+            ?? state.meshPlates[safe: state.currentPlateIndex]?.id
             ?? state.plates[safe: state.currentPlateIndex]?.index
             ?? 1
     }
 
     private func requestPlateInfo(plateNumber: Int) {
         guard let session = archiveSession, state.plateInfoRequested.insert(plateNumber).inserted else { return }
+        let cancellation = previewCancellation
         session.async { [weak self] archive in
             guard let archive else {
                 DispatchQueue.main.async { [weak self] in
@@ -1180,13 +1281,19 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 }
                 return
             }
-            let info = ThreeMFExtractor.extractPlateInfo(plateIndex: plateNumber, from: archive)
+            let info = ThreeMFExtractor.extractPlateInfo(
+                plateIndex: plateNumber,
+                from: archive,
+                cancellation: cancellation
+            )
             guard let info else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.archiveSession === session else { return }
                 self.state.plateInfoByNumber[plateNumber] = info
                 guard self.currentPlateNumber == plateNumber else { return }
-                if let stats = self.state.hudStats {
+                if let toolpath = self.state.loadedToolpath {
+                    self.hudView?.update(toolpathStats: self.makeToolpathStats(for: toolpath))
+                } else if let stats = self.state.hudStats {
                     let merged = HUDStats(
                         triangleCount: stats.triangleCount,
                         vertexCount: stats.vertexCount,
@@ -1202,7 +1309,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
                 } else if self.scnView == nil {
                     self.hudView?.updatePlatePreview(
                         fileSize: self.state.fileSizeBytes,
-                        plateNumber: self.state.currentPlateIndex + 1,
+                        plateNumber: plateNumber,
                         plateCount: max(1, self.state.plates.count),
                         bambuPlate: info
                     )

@@ -114,6 +114,31 @@ final class PerformanceTests: XCTestCase {
         )
     }
 
+    func testSlicedPlateBudget() throws {
+        let url = largeGCode.appendingPathExtension("3mf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let archive = try Archive(url: url, accessMode: .create, pathEncoding: nil)
+        let data = try Data(contentsOf: largeGCode)
+        for plate in [1, 7, 16] {
+            try archive.addEntry(
+                with: "Metadata/plate_\(plate).gcode", type: .file,
+                uncompressedSize: Int64(data.count), compressionMethod: .deflate
+            ) { offset, count in
+                data.subdata(in: Int(offset) ..< Int(offset) + count)
+            }
+        }
+        let start = CFAbsoluteTimeGetCurrent()
+        let source = try ThreeMFArchive(url: url)
+        let path = try source.parsePlateToolpath(
+            7, limits: .quickLook, outputSegmentBudget: 4096, computesStatistics: true
+        )
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertEqual(source.gcodePlateNumbers, [1, 7, 16])
+        XCTAssertEqual(path.totalSegmentCount, 50001)
+        XCTAssertLessThanOrEqual(path.segments.count, 4096)
+        XCTAssertLessThan(elapsed, Self.largeBudgetSeconds)
+    }
+
     func testRender3MFThumbnailBudget() throws {
         let start = CFAbsoluteTimeGetCurrent()
         let mesh = try ThreeMFMeshParser.parseMesh(from: large3MF, limits: .quickLook)

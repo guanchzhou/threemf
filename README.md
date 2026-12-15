@@ -20,7 +20,7 @@
 ## Features
 
 - **Instant preview** — shows the embedded thumbnail immediately for `.3mf` files, with a "Show 3D" button to load the full interactive view on demand
-- **G-code toolpath preview** with layer scrubber, animation playback, and 4 color modes (layer rainbow / travel-vs-extrusion / feedrate heatmap / uniform)
+- **G-code toolpath preview** for standalone files and sliced Bambu/Orca plates, with a layer scrubber, playback and six color modes (layer, travel vs extrusion, feedrate, uniform, feature, filament). Use the arrow keys to switch plates and `C` to change colors.
 - Interactive 3D preview with mouse rotation, pan, and zoom
 - Progress bar while loading large models (2M+ triangles)
 - Supports `.3mf` (Bambu Lab, PrusaSlicer, etc.), `.stl` (binary and ASCII), and `.gcode`

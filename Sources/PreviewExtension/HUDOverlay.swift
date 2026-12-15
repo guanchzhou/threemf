@@ -29,6 +29,7 @@ struct ToolpathHUDStats {
     let dimensionsMM: simd_float3
     let fileSize: Int64
     let colorMode: String
+    var bambuPlate: BambuPlateInfo?
 }
 
 /// Translucent panel showing triangle/vertex/bbox/volume/file/metadata. Toggleable via `i`.
@@ -301,7 +302,9 @@ final class HUDOverlay: NSVisualEffectView {
         bambuPlate: BambuPlateInfo?
     ) -> String {
         var lines: [String] = []
-        if plateCount > 1 {
+        if plateNumber > plateCount {
+            lines.append(String(format: String(localized: "Plate %d"), plateNumber))
+        } else if plateCount > 1 {
             lines.append("\(String(localized: "Plate")): \(plateNumber) / \(plateCount)")
         }
         if let bp = bambuPlate {
@@ -319,10 +322,22 @@ final class HUDOverlay: NSVisualEffectView {
             lines.append("\(String(localized: "Title")): \(sanitize(title))")
         }
         if let machine = bp.machineId {
-            lines.append("\(String(localized: "Printer")): \(sanitize(machine))")
+            var printerLine = sanitize(machine)
+            if let variant = bp.printerVariant, !variant.isEmpty {
+                printerLine += " (\(sanitize(variant)))"
+            } else if let nozzles = bp.nozzleDiameters, !nozzles.isEmpty {
+                let nozzleStr = nozzles.map { String(format: "%.2f", $0) }.joined(separator: "/")
+                printerLine += " (\(nozzleStr) mm)"
+            }
+            lines.append("\(String(localized: "Printer")): \(printerLine)")
         }
         if let g = bp.totalFilamentGrams, g.isFinite {
             lines.append("\(String(localized: "Filament")): \(String(format: "%.1f g", g))")
+        } else if let slots = bp.filamentSlots, !slots.isEmpty {
+            let slotSum = slots.compactMap(\.usedGrams).reduce(0, +)
+            if slotSum.isFinite, slotSum > 0 {
+                lines.append("\(String(localized: "Filament")): \(String(format: "%.1f g", slotSum))")
+            }
         }
         if let s = bp.predictionSeconds, s > 0 {
             let h = s / 3600
@@ -351,16 +366,19 @@ final class HUDOverlay: NSVisualEffectView {
         let extruded = stats.totalExtrudedMM.isFinite ? stats.totalExtrudedMM : 0
         let travel = stats.totalTravelMM.isFinite ? stats.totalTravelMM : 0
 
-        let lines = [
+        var lines = [
             "\(String(localized: "Layers")): \(stats.layerCount.formatted())",
             "\(String(localized: "Segments")): \(stats.segmentCount.formatted())",
             "\(String(localized: "Extruded")): \(String(format: "%.1f mm", extruded))",
             "\(String(localized: "Travel")): \(String(format: "%.1f mm", travel))",
             "\(String(localized: "Bounds")): \(dimsStr)",
-            "\(String(localized: "Print Time")): \(etaStr)",
             "\(String(localized: "Color Mode")): \(stats.colorMode)",
             "\(String(localized: "File")): \(fileSizeString(stats.fileSize))",
         ]
+        if let plate = stats.bambuPlate { appendBambuLines(&lines, bp: plate) }
+        if (stats.bambuPlate?.predictionSeconds ?? 0) <= 0 {
+            lines.append("\(String(localized: "Print Time")): \(etaStr)")
+        }
         return lines.joined(separator: "\n")
     }
 }
