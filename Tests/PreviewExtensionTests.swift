@@ -293,7 +293,7 @@ final class PreviewExtensionTests: XCTestCase {
             var opened: [URL] = []
             hud.openListing = { opened.append($0) }
             vc.infoBadgeButton?.performClick(nil)
-            await waitUntil { hud.alphaValue >= 0.95 }
+            await waitUntil { hud.alphaValue >= 0.95 && !hud.makerWorldButton.isHidden }
             vc.view.layoutSubtreeIfNeeded()
             let button = hud.makerWorldButton
             XCTAssertFalse(button.isHidden)
@@ -311,6 +311,53 @@ final class PreviewExtensionTests: XCTestCase {
             try await loadPreview(vc: vc, url: unrelated)
             XCTAssertEqual(vc.currentHUDView?.makerWorldButton.isHidden, true)
         }
+    }
+
+    func testMakerWorldKeepsRootListingAfterShow3D() async throws {
+        try await withHarness { h in
+            let url = try makeLargePlate3MF(
+                metadata: #"<metadata name="SourceURL">https://makerworld.com/en/models/123</metadata>"#,
+                objectMetadata: #"<metadata name="SourceURL">https://makerworld.com/en/models/456</metadata>"#
+            )
+            defer { try? FileManager.default.removeItem(at: url) }
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: url)
+            vc.infoBadgeButton?.performClick(nil)
+            let expected = "https://makerworld.com/en/models/123"
+            await waitUntil { vc.currentHUDView?.makerWorldButton.toolTip == expected }
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "\r", keyCode: 36)))
+            await waitUntil { vc.currentSceneView != nil }
+            XCTAssertEqual(vc.currentHUDView?.makerWorldButton.toolTip, expected)
+        }
+    }
+
+    func testMakerWorldRequiresCompleteRootMetadata() throws {
+        func listing(_ xml: String) throws -> String? {
+            let url = try makeArchive(entries: [("3D/3dmodel.model", Data(xml.utf8))])
+            defer { try? FileManager.default.removeItem(at: url) }
+            let archive = try ThreeMFArchive(url: url)
+            return MakerWorldListing.read(from: archive, cancellation: nil)?.url.absoluteString
+        }
+
+        let start = #"<model><metadata name="Origin">MakerWorld</metadata>"#
+        let field = #"<metadata name="DesignId">123"#
+        let end = "45</metadata><resources/></model>"
+        let expected = "https://makerworld.com/en/models/12345"
+        XCTAssertEqual(try listing(start + field + "<!--comment-->" + end), expected)
+        XCTAssertEqual(try listing(start + field + "<![CDATA[45]]></metadata><resources/></model>"), expected)
+        let longText = String(repeating: "x", count: ThreeMFMeshParser.maxMetadataStringLength + 1)
+        let description = "<metadata name=\"Description\">\(longText)</metadata>"
+        XCTAssertEqual(try listing(start + description + field + end), expected)
+        XCTAssertNil(try listing(start + field + longText + end))
+        let padding = ThreeMFMeshParser.metadataPrefixBytes - start.utf8.count - field.utf8.count
+        XCTAssertNil(try listing(start + String(repeating: " ", count: padding) + field + end))
+        XCTAssertNil(try listing(start + field + "</metadata>"))
+        XCTAssertNil(try listing(start + field + "<part/>" + end))
+        XCTAssertNil(try listing(start + field + "</metadata>" + field + end))
+        XCTAssertNil(try listing("<!DOCTYPE model>" + start + field + end))
+        let object = "<object id=\"1\">\(field)45</metadata></object>"
+        XCTAssertNil(try listing(start + "<resources>\(object)</resources></model>"))
     }
 
     func testMakerWorldLinkLoadsOnDemandForPlateAndSlicedPreviews() async throws {
@@ -562,13 +609,14 @@ final class PreviewExtensionTests: XCTestCase {
         return try makeArchive(entries: [("3D/3dmodel.model", Data(modelXML.utf8))])
     }
 
-    private func makeLargePlate3MF(metadata: String = "") throws -> URL {
+    private func makeLargePlate3MF(metadata: String = "", objectMetadata: String = "") throws -> URL {
         let modelXML = """
         <?xml version="1.0" encoding="UTF-8"?>
         <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
           \(metadata)
           <resources>
             <object id="1">
+              \(objectMetadata)
               <mesh>
                 <vertices>
                   <vertex x="0" y="0" z="0" />

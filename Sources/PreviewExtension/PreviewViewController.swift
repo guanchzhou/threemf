@@ -72,7 +72,7 @@ private struct PreviewContentState {
     var currentPlateIndex: Int = 0
     var plateInfoByNumber: [Int: BambuPlateInfo] = [:]
     var plateInfoRequested: Set<Int> = []
-    var listingRequested = false
+    var listingCancellation: ParseCancellation?
     var listing: MakerWorldListing?
     var hudStats: HUDStats?
     var defaultCameraPosition: SCNVector3?
@@ -160,6 +160,7 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
         axisGizmoNode = nil
         bedGridNode = nil
         if !preservingArchiveSession {
+            state.listingCancellation?.cancel()
             archiveSession = nil
             state = PreviewContentState()
             view.subviews.forEach { $0.removeFromSuperview() }
@@ -1334,24 +1335,18 @@ class PreviewViewController: NSViewController, @preconcurrency QLPreviewingContr
 
     private func showMakerWorldListing(in hud: HUDOverlay) {
         guard let session = archiveSession else { return }
-        if let mesh = state.loadedMesh {
-            hud.listing = mesh.metadata.flatMap(MakerWorldListing.init)
-            return
-        }
 
-        // Thumbnail and sliced previews share one root model across all plates.
+        // Use the same root metadata for every mode, never the mesh's flattened object metadata.
         hud.listing = state.listing
-        guard !state.listingRequested else { return }
-        state.listingRequested = true
-        let cancellation = previewCancellation
+        guard state.listingCancellation == nil else { return }
+        // Show 3D cancels the plate load, but the listing belongs to the archive.
+        let cancellation = ParseCancellation()
+        state.listingCancellation = cancellation
         session.async { [weak self] archive in
             guard let archive else { return }
-            let metadata = try? ThreeMFMeshParser.parseMetadata(
-                from: archive, limits: .quickLook, cancellation: cancellation
-            )
-            let listing = metadata.flatMap(MakerWorldListing.init)
+            let listing = MakerWorldListing.read(from: archive, cancellation: cancellation)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.archiveSession === session, self.state.loadedMesh == nil else { return }
+                guard let self, self.archiveSession === session else { return }
                 self.state.listing = listing
                 self.hudView?.listing = listing
             }
