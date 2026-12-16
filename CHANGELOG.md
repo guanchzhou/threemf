@@ -4,6 +4,8 @@ All notable changes to threemf are documented here. Format: Keep a Changelog. Ve
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-16
+
 ### Fixed
 - **MakerWorld links**: Show 3D keeps the project’s listing instead of switching to an object’s link. Quick Look reads the full design number across XML comments and hides the link if the metadata header is incomplete.
 
