@@ -246,6 +246,158 @@ final class PreviewExtensionTests: XCTestCase {
         }
     }
 
+    func testMakerWorldListingRequiresAnUnambiguousPublicModel() {
+        func listing(_ fields: [String: String]) -> String? {
+            MakerWorldListing(metadata: ThreeMFMetadata(other: fields))?.url.absoluteString
+        }
+
+        let expected = "https://makerworld.com/en/models/12345"
+        XCTAssertEqual(listing(["Origin": "MakerWorld", "DesignId": "12345"]), expected)
+        XCTAssertEqual(listing(["Description": "https://makerworld.com/models/12345/"]), expected)
+        XCTAssertEqual(
+            listing(["SourceURL": "https://makerworld.com/de/models/12345-case?from=share#profileId-99"]),
+            expected
+        )
+        XCTAssertNil(listing(["DesignModelId": "USabc123", "DesignProfileId": "12345"]))
+        XCTAssertNil(listing(["DesignId": "12345"]))
+        XCTAssertNil(listing(["Origin": "MakerWorld", "DesignId": "0"]))
+        XCTAssertNil(listing(["Origin": "MakerWorld", "DesignId": "9" + String(repeating: "0", count: 50)]))
+        XCTAssertNil(listing(["Description": "Also see \(expected)"]))
+        XCTAssertNil(listing(["Source": expected, "ModelURL": "https://makerworld.com/en/models/789"]))
+        for invalid in [
+            "http://makerworld.com/en/models/12345", "https://makerworld.com.example.org/en/models/12345",
+            "https://example.org@makerworld.com/en/models/12345", "https://makerworld.com:8443/en/models/12345",
+            "https://makerworld.com/en/models/12345/other", "https://makerworld.com/en/models/12345abc",
+            "https://makerworld.com/en/models/12345%2Fother", "https://makerworld.com/en/models/0",
+            "https://makerworld.com/en/users/12345", "file:///en/models/12345",
+        ] {
+            XCTAssertNil(listing(["SourceURL": invalid]), invalid)
+        }
+    }
+
+    func testMakerWorldButtonOpensOnlyOnClickAndResetsAcrossFiles() async throws {
+        try await withHarness { h in
+            let small = try makeSmall3MF(metadata: """
+            <metadata name="SourceURL">https://makerworld.com/fr/models/12345-case?x=1&amp;y=2</metadata>
+            """)
+            let unrelated = try makeSmall3MF()
+            defer {
+                try? FileManager.default.removeItem(at: small)
+                try? FileManager.default.removeItem(at: unrelated)
+            }
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.resize(to: NSSize(width: 240, height: 240))
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: small)
+            let hud = try XCTUnwrap(vc.currentHUDView)
+            var opened: [URL] = []
+            hud.openListing = { opened.append($0) }
+            vc.infoBadgeButton?.performClick(nil)
+            await waitUntil { hud.alphaValue >= 0.95 && !hud.makerWorldButton.isHidden }
+            vc.view.layoutSubtreeIfNeeded()
+            let button = hud.makerWorldButton
+            XCTAssertFalse(button.isHidden)
+            XCTAssertFalse(button.bounds.isEmpty)
+            XCTAssertTrue(hud.bounds.contains(button.convert(button.bounds, to: hud)))
+            let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+            XCTAssertTrue(hud.hitTest(button.convert(center, to: hud.superview)) === button)
+            XCTAssertTrue(opened.isEmpty)
+            button.performClick(nil)
+            XCTAssertEqual(opened.map(\.absoluteString), ["https://makerworld.com/en/models/12345"])
+            hud.closeButtonForTesting.performClick(nil)
+            button.performClick(nil)
+            XCTAssertEqual(opened.count, 1)
+            vc.infoBadgeButton?.performClick(nil)
+            try await loadPreview(vc: vc, url: unrelated)
+            XCTAssertEqual(vc.currentHUDView?.makerWorldButton.isHidden, true)
+        }
+    }
+
+    func testMakerWorldKeepsRootListingAfterShow3D() async throws {
+        try await withHarness { h in
+            let url = try makeLargePlate3MF(
+                metadata: #"<metadata name="SourceURL">https://makerworld.com/en/models/123</metadata>"#,
+                objectMetadata: #"<metadata name="SourceURL">https://makerworld.com/en/models/456</metadata>"#
+            )
+            defer { try? FileManager.default.removeItem(at: url) }
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: url)
+            vc.infoBadgeButton?.performClick(nil)
+            let expected = "https://makerworld.com/en/models/123"
+            await waitUntil { vc.currentHUDView?.makerWorldButton.toolTip == expected }
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "\r", keyCode: 36)))
+            await waitUntil { vc.currentSceneView != nil }
+            XCTAssertEqual(vc.currentHUDView?.makerWorldButton.toolTip, expected)
+        }
+    }
+
+    func testMakerWorldRequiresCompleteRootMetadata() throws {
+        func listing(_ xml: String) throws -> String? {
+            let url = try makeArchive(entries: [("3D/3dmodel.model", Data(xml.utf8))])
+            defer { try? FileManager.default.removeItem(at: url) }
+            let archive = try ThreeMFArchive(url: url)
+            return MakerWorldListing.read(from: archive, cancellation: nil)?.url.absoluteString
+        }
+
+        let start = #"<model><metadata name="Origin">MakerWorld</metadata>"#
+        let field = #"<metadata name="DesignId">123"#
+        let end = "45</metadata><resources/></model>"
+        let expected = "https://makerworld.com/en/models/12345"
+        XCTAssertEqual(try listing(start + field + "<!--comment-->" + end), expected)
+        XCTAssertEqual(try listing(start + field + "<![CDATA[45]]></metadata><resources/></model>"), expected)
+        let longText = String(repeating: "x", count: ThreeMFMeshParser.maxMetadataStringLength + 1)
+        let description = "<metadata name=\"Description\">\(longText)</metadata>"
+        XCTAssertEqual(try listing(start + description + field + end), expected)
+        XCTAssertNil(try listing(start + field + longText + end))
+        let padding = ThreeMFMeshParser.metadataPrefixBytes - start.utf8.count - field.utf8.count
+        XCTAssertNil(try listing(start + String(repeating: " ", count: padding) + field + end))
+        XCTAssertNil(try listing(start + field + "</metadata>"))
+        XCTAssertNil(try listing(start + field + "<part/>" + end))
+        XCTAssertNil(try listing(start + field + "</metadata>" + field + end))
+        XCTAssertNil(try listing("<!DOCTYPE model>" + start + field + end))
+        let object = "<object id=\"1\">\(field)45</metadata></object>"
+        XCTAssertNil(try listing(start + "<resources>\(object)</resources></model>"))
+    }
+
+    func testMakerWorldLinkLoadsOnDemandForPlateAndSlicedPreviews() async throws {
+        try await withHarness { h in
+            let metadata = """
+            <metadata name="Origin">MakerWorld</metadata>
+            <metadata name="DesignId">23456</metadata>
+            """
+            let large = try makeLargePlate3MF(metadata: metadata)
+            let slicedModel = """
+            <model><metadata name="ModelURL">https://makerworld.com/en/models/6789</metadata><resources/></model>
+            """
+            let sliced = try makeArchive(entries: [
+                ("3D/3dmodel.model", Data(slicedModel.utf8)),
+                ("Metadata/plate_1.gcode", Data("G1 X1 E1\n".utf8)),
+                ("Metadata/plate_2.gcode", Data("G1 X2 E1\nG1 X3 E2\n".utf8)),
+            ])
+            defer {
+                try? FileManager.default.removeItem(at: large)
+                try? FileManager.default.removeItem(at: sliced)
+            }
+            let vc = PreviewViewController(userDefaults: h.userDefaults)
+            h.host(vc: vc)
+            try await loadPreview(vc: vc, url: large)
+            XCTAssertEqual(vc.currentHUDView?.makerWorldButton.isHidden, true)
+            vc.infoBadgeButton?.performClick(nil)
+            let expected = "https://makerworld.com/en/models/23456"
+            await waitUntil { vc.currentHUDView?.makerWorldButton.toolTip == expected }
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "\r", keyCode: 36)))
+            await waitUntil { vc.currentSceneView != nil }
+            XCTAssertEqual(vc.currentHUDView?.makerWorldButton.toolTip, expected)
+            try await loadPreview(vc: vc, url: sliced)
+            let slicedURL = "https://makerworld.com/en/models/6789"
+            await waitUntil { vc.currentHUDView?.makerWorldButton.toolTip == slicedURL }
+            XCTAssertTrue(vc.handleRootKeyDown(event: h.keyEvent(characters: "", keyCode: 124)))
+            await waitUntil { vc.currentToolpath?.totalSegmentCount == 2 }
+            XCTAssertEqual(vc.currentHUDView?.makerWorldButton.toolTip, slicedURL)
+        }
+    }
+
     func testHiddenHUD_hitTestPassThroughInTopLeft() async throws {
         try await withHarness { h in
             let small3MF = try makeSmall3MF()
@@ -434,10 +586,11 @@ final class PreviewExtensionTests: XCTestCase {
 
     // MARK: - Fixtures
 
-    private func makeSmall3MF() throws -> URL {
+    private func makeSmall3MF(metadata: String = "") throws -> URL {
         let modelXML = """
         <?xml version="1.0" encoding="UTF-8"?>
         <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          \(metadata)
           <resources>
             <object id="1">
               <mesh>
@@ -456,12 +609,14 @@ final class PreviewExtensionTests: XCTestCase {
         return try makeArchive(entries: [("3D/3dmodel.model", Data(modelXML.utf8))])
     }
 
-    private func makeLargePlate3MF() throws -> URL {
+    private func makeLargePlate3MF(metadata: String = "", objectMetadata: String = "") throws -> URL {
         let modelXML = """
         <?xml version="1.0" encoding="UTF-8"?>
         <model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+          \(metadata)
           <resources>
             <object id="1">
+              \(objectMetadata)
               <mesh>
                 <vertices>
                   <vertex x="0" y="0" z="0" />

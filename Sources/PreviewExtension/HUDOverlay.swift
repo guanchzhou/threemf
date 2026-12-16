@@ -49,6 +49,14 @@ final class HUDOverlay: NSVisualEffectView {
 
     private let label = NSTextField(labelWithString: "")
     private let closeButton = NSButton()
+    let makerWorldButton = NSButton()
+    var openListing: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var listing: MakerWorldListing? {
+        didSet {
+            makerWorldButton.toolTip = listing?.url.absoluteString
+            makerWorldButton.isHidden = listing == nil
+        }
+    }
 
     private var pendingContent: Content?
     private var needsRender = false
@@ -117,7 +125,23 @@ final class HUDOverlay: NSVisualEffectView {
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
+
+        let linkTitle = String(localized: "Open on MakerWorld")
+        makerWorldButton.title = "\(linkTitle) ↗"
+        makerWorldButton.setAccessibilityLabel(linkTitle)
+        makerWorldButton.isBordered = false
+        makerWorldButton.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        makerWorldButton.contentTintColor = .linkColor
+        makerWorldButton.target = self
+        makerWorldButton.action = #selector(handleListing)
+        makerWorldButton.isHidden = true
+
+        let content = NSStackView(views: [label, makerWorldButton])
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 4
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
 
         closeButton.title = "×"
         closeButton.isBordered = false
@@ -135,10 +159,10 @@ final class HUDOverlay: NSVisualEffectView {
         NSLayoutConstraint.activate([
             widthAnchor.constraint(lessThanOrEqualToConstant: 340),
 
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
+            content.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            content.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
 
             closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
@@ -149,6 +173,11 @@ final class HUDOverlay: NSVisualEffectView {
 
     @objc private func handleClose() {
         onClose?()
+    }
+
+    @objc private func handleListing() {
+        guard isAcceptingHits, !isHidden, let listing else { return }
+        openListing(listing.url)
     }
 
     func flushPendingStats() {

@@ -205,12 +205,28 @@ public enum ThreeMFMeshParser {
     ) throws -> ThreeMFMetadata? {
         try cancellation?.check()
         let archive = try ThreeMFArchive(url: fileURL, cancellation: cancellation)
+        guard let data = try rootModelPrefix(from: archive, cancellation: cancellation) else { return nil }
+        let result = FastMeshScanner.scan(
+            data,
+            limits: limits,
+            cancellation: cancellation,
+            metadataOnly: true,
+            decodesColors: false
+        )
+        try cancellation?.check()
+        return result.metadata.isEmpty ? nil : result.metadata
+    }
+
+    static func rootModelPrefix(
+        from archive: ThreeMFArchive,
+        cancellation: ParseCancellation?
+    ) throws -> Data? {
+        try cancellation?.check()
         for path in rootModelCandidates(archive, cancellation: cancellation) {
             try cancellation?.check()
             guard let entry = archive.entry(path) else { continue }
-            let data: Data
             do {
-                data = try extractPrefix(
+                return try extractPrefix(
                     archive,
                     entry: entry,
                     maxBytes: metadataPrefixBytes,
@@ -221,15 +237,6 @@ public enum ThreeMFMeshParser {
             } catch {
                 continue
             }
-            let result = FastMeshScanner.scan(
-                data,
-                limits: limits,
-                cancellation: cancellation,
-                metadataOnly: true,
-                decodesColors: false
-            )
-            try cancellation?.check()
-            return result.metadata.isEmpty ? nil : result.metadata
         }
         return nil
     }
